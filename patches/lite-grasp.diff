@@ -1,0 +1,492 @@
+--- a/lite_ws/.dsh/skills/lite-grasp/lite_grasp_agent/motion_port.py
++++ b/lite_ws/.dsh/skills/lite-grasp/lite_grasp_agent/motion_port.py
+@@ -60,11 +60,8 @@
+         self.url = url or os.environ.get("LITE_MOTION_URL") or URL_DEFAULT
+         self.connect_timeout = float(connect_timeout)
+         self._lock = threading.Lock()
+-        self._thread: threading.Thread | None = None
+-        self._loop = None
+-        self._client = None
+-        self._started = threading.Event()
+-        self._err: str | None = None
++        self._sid: str | None = None
++        self._rid = 0
+         self._caps: dict[str, Any] | None = None
+         self._names: list[str] = []
+         self._used_arms: set[str] = set()
+@@ -72,53 +69,88 @@
+         self.last_error: str | None = None
+ 
+     # ---------------------------------------------------------------- 连接管理
++    # 2026-12-12：原实现依赖 `mcp.client.Client`（本机 mcp 1.20 没有这个类 → 端口根本连不上），
++    # 且不带鉴权头（lite_mcp_server 要求 Bearer token）。改成标准库同步 streamable-HTTP 客户端：
++    # 不再起后台事件循环，调用方线程直接发 POST；token 取 LITE_MOTION_TOKEN / MCP_AUTH_TOKEN /
++    # ~/.config/lite-mcp/robot.token。
++    @staticmethod
++    def _token() -> str:
++        for k in ("LITE_MOTION_TOKEN", "MCP_AUTH_TOKEN"):
++            v = (os.environ.get(k) or "").strip()
++            if v:
++                return v
++        p = os.environ.get("LITE_MOTION_TOKEN_FILE") or os.path.expanduser("~/.config/lite-mcp/robot.token")
++        try:
++            with open(p, encoding="utf-8") as f:
++                return f.readline().strip()
++        except OSError:
++            return ""
++
++    def _post(self, payload: dict, timeout: float, reply: bool = True) -> dict | None:
++        import urllib.error
++        import urllib.request
++
++        headers = {"Content-Type": "application/json",
++                   "Accept": "application/json, text/event-stream"}
++        tok = self._token()
++        if tok:
++            headers["Authorization"] = f"Bearer {tok}"
++        if self._sid:
++            headers["Mcp-Session-Id"] = self._sid
++        req = urllib.request.Request(self.url, data=json.dumps(payload).encode(),
++                                     headers=headers, method="POST")
++        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))  # 本机回环不走代理
++        try:
++            with opener.open(req, timeout=timeout) as r:
++                sid = r.headers.get("Mcp-Session-Id")
++                if sid:
++                    self._sid = sid
++                body = r.read().decode("utf-8", "replace")
++                ctype = r.headers.get("Content-Type", "")
++        except urllib.error.HTTPError as exc:
++            if exc.code in (400, 404) and self._sid:
++                self._sid = None          # 服务端重启后旧 session 失效：交给上层重握手
++            raise PortError(f"HTTP {exc.code}: {exc.read()[:200]!r}") from exc
++        except OSError as exc:
++            raise PortError(f"连接 {self.url} 失败：{exc}") from exc
++        if not reply or not body.strip():
++            return None
++        if "text/event-stream" in ctype:
++            msgs = [ln[5:].strip() for ln in body.splitlines() if ln.startswith("data:")]
++            objs = [json.loads(m) for m in msgs if m]
++            return objs[-1] if objs else None
++        return json.loads(body)
++
++    def _handshake(self) -> None:
++        self._sid = None
++        self._rid += 1
++        self._post({"jsonrpc": "2.0", "id": self._rid, "method": "initialize",
++                    "params": {"protocolVersion": "2025-03-26", "capabilities": {},
++                               "clientInfo": {"name": "lite-grasp-motion-port", "version": "2"}}},
++                   timeout=self.connect_timeout)
++        self._post({"jsonrpc": "2.0", "method": "notifications/initialized"},
++                   timeout=self.connect_timeout, reply=False)
++
+     def _ensure(self) -> None:
+-        if self._started.is_set() and self._client is not None:
+-            return
+         with self._lock:
+-            if self._started.is_set() and self._client is not None:
++            if self._sid is not None and self._caps is not None:
+                 return
+-            self._started.clear()
+-            self._err = None
+-            self._thread = threading.Thread(target=self._run_loop, name="mcp-port", daemon=True)
+-            self._thread.start()
+-        if not self._started.wait(self.connect_timeout):
+-            raise PortError(f"连接 {self.url} 超时（{self.connect_timeout:g}s）")
+-        if self._client is None:
+-            raise PortError(f"连接 {self.url} 失败：{self._err}")
+-
+-    def _run_loop(self) -> None:
+-        import asyncio
+-
+-        from mcp.client import Client
+-
+-        self._loop = asyncio.new_event_loop()
+-        asyncio.set_event_loop(self._loop)
+-
+-        async def runner():
+-            async with Client(self.url) as c:
+-                self._client = c
+-                caps = await self._call_raw_async(c, "capabilities", {})
+-                self._caps = caps or {}
+-                self._names = list(self._caps.get("joint_names") or [])
+-                self._started.set()
+-                await asyncio.Event().wait()      # 连接常驻，直到进程退出
+-
+-        try:
+-            self._loop.run_until_complete(runner())
+-        except Exception as exc:  # noqa: BLE001
+-            self._err = f"{type(exc).__name__}: {exc}"
+-            self._client = None
+-            self._started.set()
+-
+-    @staticmethod
+-    async def _call_raw_async(client, name: str, args: dict) -> dict | None:
+-        res = await client.call_tool(name, args)
++            self._handshake()
++            self._caps = self._rpc_tool("capabilities", {}, self.connect_timeout) or {}
++            self._names = list(self._caps.get("joint_names") or [])
++
++    def _rpc_tool(self, name: str, args: dict, timeout: float) -> dict | None:
++        self._rid += 1
++        resp = self._post({"jsonrpc": "2.0", "id": self._rid, "method": "tools/call",
++                           "params": {"name": name, "arguments": args}}, timeout=timeout)
++        if not resp:
++            return None
++        if "error" in resp:
++            raise PortError(f"{name}: {resp['error']}")
+         txt = ""
+-        for block in (res.content or []):
+-            t = getattr(block, "text", None)
+-            if t:
+-                txt = t
++        for block in (resp.get("result") or {}).get("content") or []:
++            if block.get("type") == "text" and block.get("text"):
++                txt = block["text"]
+                 break
+         if not txt:
+             return None
+@@ -128,19 +160,21 @@
+             return {"_raw": txt}
+ 
+     def _call_tool(self, name: str, args: dict, timeout: float = 180.0) -> dict:
+-        """同步调用一个 MCP 工具：提交到**连接所在的那个**事件循环（不能另起循环）。"""
++        """同步调用一个 lite_mcp_server 工具；session 失效时重握手重试一次。"""
+         self._ensure()
+-        if self._loop is None or self._client is None:
+-            raise PortError(f"{name}: 连接未就绪（{self._err}）")
+-        import asyncio
+-
+-        fut = asyncio.run_coroutine_threadsafe(
+-            self._call_raw_async(self._client, name, args), self._loop)
+-        try:
+-            out = fut.result(timeout=timeout)
+-        except Exception as exc:  # noqa: BLE001
+-            fut.cancel()
+-            raise PortError(f"{name} 调用失败：{type(exc).__name__}: {exc}") from exc
++        for attempt in (0, 1):
++            try:
++                with self._lock:
++                    out = self._rpc_tool(name, args, timeout)
++                break
++            except PortError as exc:
++                self.last_error = str(exc)
++                if attempt == 0 and self._sid is None:
++                    with self._lock:
++                        self._caps = None
++                    self._ensure()
++                    continue
++                raise PortError(f"{name} 调用失败：{exc}") from exc
+         self.calls += 1
+         if not out:
+             raise PortError(f"{name} 没有返回内容")
+@@ -262,15 +296,23 @@
+                 "stable": round(stable, 6), "stopped": stopped,
+                 "elapsed": round(time.monotonic() - t0, 2)}
+ 
++    @staticmethod
++    def _auto_arm() -> bool:
++        return (os.environ.get("LITE_MOTION_AUTO_ARM") or "").strip().lower() in ("1", "true", "yes", "on")
++
+     def _ensure_armed(self) -> None:
+         """运动前确认已 arm（lite_mcp_server 的运动工具都要求 armed）。
+ 
+-        旧 motion_service 没有"arm"概念（`start`/`enable` 只保证运控在 RUNNING），
+-        这里把两者对齐：真正要动的时候确保开关打开，否则工具会被拒。
++        2026-12-12：默认**不再替操作员 arm**。arm 是服务的人工运动闸门（"操作员确认工作区已清空"），
++        抓取子流程静默 arm 等于绕过它。未 arm 时直接拒绝并说明；只有显式
++        LITE_MOTION_AUTO_ARM=1（离线/仿真自动化）才保留旧的自动 arm 行为。
+         """
+         st = self._call_tool("get_status", {})
+         if (st.get("status") or {}).get("armed"):
+             return
++        if not self._auto_arm():
++            raise PortError("lite_mcp_server 未 arm：请操作员确认工作区后先调用 arm(confirm=true)，"
++                            "再执行抓取步骤（抓取流程不会替你 arm）")
+         r = self._call_tool("arm", {"confirm": True})
+         if not r.get("ok"):
+             raise PortError(f"arm 被拒：{r.get('reason')}")
+@@ -289,7 +331,11 @@
+             # 旧协议的 start = "确保能下发"；新服务对应 arm(confirm=true)。
+             # 运控本身的 enable/TRACKING 仍由 stack 层负责（MCP 不碰）。
+             self._ensure()
+-            r = self._call_tool("arm", {"confirm": True})
++            try:
++                self._ensure_armed()
++                r = {"ok": True}
++            except PortError as exc:
++                r = {"ok": False, "reason": str(exc)}
+             # 旧 motion_service 的 start 返回里带 state/bridge_mode，
+             # `_grasp_top_impl` 直接 st["state"] —— MCP 端口缺这两个键会 KeyError('state')，
+             # 表现为"顶抓路线永远 motion service not ready: 'state'"（侧抓不读它所以没事）。
+--- a/lite_ws/.dsh/skills/lite-grasp/lite_grasp_agent/perception.py
++++ b/lite_ws/.dsh/skills/lite-grasp/lite_grasp_agent/perception.py
+@@ -19,6 +19,7 @@
+ import math
+ import os
+ import struct
++import time
+ import xml.etree.ElementTree as ET
+ from pathlib import Path
+ 
+@@ -353,6 +354,11 @@
+     import shutil
+     import subprocess
+     import time
++    if (os.environ.get("LITE_GRASP_NO_CAM_RESTART") or "").strip().lower() in ("1", "true", "yes", "on"):
++        # 共用栈：头相机由本机栈（lite_realsense）管理，别人也在用；这里 kill -9 + 换参数重拉
++        # 会打断其它客户端，也会把 lite_depth_server 的输入换掉。只报告，不动进程。
++        return {"restarted": False, "procs": len(_cam_procs()),
++                "skipped": "LITE_GRASP_NO_CAM_RESTART=1（共用栈不重启头相机）"}
+     t0 = time.monotonic()
+     for pid in _cam_procs():
+         try:
+@@ -591,12 +597,86 @@
+     return K
+ 
+ 
++# ---------------------------------------------------------------- 腕相机：ROS 话题来源（2026-12-12）
++# 共用栈里两路腕相机由 usb_cam 常驻采集（720p MJPEG 直通 → .../image_raw/compressed），
++# 设备被它独占，cv2 再开 V4L2 会失败。LITE_WRIST_SOURCE=ros 时改为订阅同一路 JPEG：
++# 像素与 cv2+MJPG 直开等价（同为相机自己编码的 1280x720 MJPEG）。
++# 新鲜度：只收 header.stamp 晚于本次请求的帧，并丢掉前 LITE_WRIST_SKIP 帧（默认 3，≈0.3 s @10 Hz），
++# 等价于原来 warm=12 的"丢前几帧"，保证拍到的是臂停稳之后的画面。
++WRIST_TOPIC = os.environ.get("LITE_WRIST_TOPIC", "/deepcybo/lite/camera/wrist_{arm}/image_raw/compressed")
++_WRIST_ROS = {}
++
++
++def _wrist_source():
++    return (os.environ.get("LITE_WRIST_SOURCE") or "v4l2").strip().lower()
++
++
++def _wrist_ros_node():
++    if "node" in _WRIST_ROS:
++        return _WRIST_ROS
++    import rclpy
++    from rclpy.executors import SingleThreadedExecutor
++    from rclpy.qos import qos_profile_sensor_data
++    from sensor_msgs.msg import CompressedImage
++    ctx = rclpy.Context()          # 独立 context：HeadCam.close() 的 try_shutdown 不会连带关掉它
++    rclpy.init(context=ctx)
++    node = rclpy.create_node("lite_grasp_wrist", context=ctx)
++    ex = SingleThreadedExecutor(context=ctx)
++    ex.add_node(node)
++    buf = {"left": [], "right": []}
++
++    def mk(arm):
++        def cb(msg):
++            st = msg.header.stamp.sec + msg.header.stamp.nanosec * 1e-9
++            q = buf[arm]
++            q.append((st, time.time(), bytes(msg.data)))
++            del q[:-8]
++        return cb
++    for a in ("left", "right"):
++        node.create_subscription(CompressedImage, WRIST_TOPIC.format(arm=a), mk(a),
++                                 qos_profile_sensor_data)
++    _WRIST_ROS.update(node=node, ex=ex, buf=buf)
++    return _WRIST_ROS
++
++
++def _grab_wrist_ros(arm="right", timeout=None, skip=None):
++    timeout = float(timeout if timeout is not None else os.environ.get("LITE_WRIST_TIMEOUT", 4.0))
++    skip = int(skip if skip is not None else os.environ.get("LITE_WRIST_SKIP", 3))
++    R = _wrist_ros_node()
++    t_req = time.time()
++    seen = 0
++    last_n = len(R["buf"][arm])
++    end = time.monotonic() + timeout
++    while time.monotonic() < end:
++        R["ex"].spin_once(timeout_sec=0.05)
++        q = R["buf"][arm]
++        fresh = [f for f in q if f[1] >= t_req and f[0] >= t_req - 0.05]
++        if len(fresh) > skip:
++            data = fresh[skip][2]
++            img = cv2.imdecode(np.frombuffer(data, np.uint8), cv2.IMREAD_COLOR)
++            if img is None:
++                raise RuntimeError(f"{arm} 腕相机帧解码失败（{len(data)} B）")
++            return img
++        seen = len(q) - last_n
++    topic = WRIST_TOPIC.format(arm=arm)
++    raise RuntimeError(f"{timeout:.0f}s 内没收到 {arm} 腕相机新帧（{topic}；收到 {seen} 帧旧/无效）——"
++                       "检查 reports/wrist_cams.sh 是否在跑、ROS_DOMAIN_ID 是否一致")
++
++
+ def grab_wrist(out_path=None, warm=12, width=WRIST_W, height=WRIST_H, arm=None, dev=None):
+     """抓一帧腕相机。默认按标定分辨率 1280x720 请求，并**回报实际尺寸**。
+ 
+     设备若给不出请求的分辨率，`wrist_K()` 会按实际尺寸换算内参，不会静默用错焦距。
+     `arm` 用于选设备（`wrist_device()`：env / ~/.calib/cameras.json）；`dev` 可直接指定节点。
+     """
++    if dev is None and _wrist_source() == "ros":
++        img = _grab_wrist_ros(arm or "right")
++        got = (img.shape[1], img.shape[0])
++        if got != (WRIST_W, WRIST_H):
++            print(f"⚠️ 腕相机话题实际 {got[0]}x{got[1]}，与标定的 {WRIST_W}x{WRIST_H} 不同 → 内参按实际尺寸换算")
++        if out_path:
++            cv2.imwrite(str(out_path), img)
++        return img
+     dev = dev or wrist_device(arm or "right")
+     cap = cv2.VideoCapture(dev, cv2.CAP_V4L2)
+     if not cap.isOpened():
+--- a/lite_ws/.dsh/skills/lite-grasp/lite_grasp_agent/stack.py
++++ b/lite_ws/.dsh/skills/lite-grasp/lite_grasp_agent/stack.py
+@@ -297,8 +297,96 @@
+             "waited_s": round(time.monotonic() - t0, 1),
+             "missing": sorted(set(names) - last)}
+ 
++# ---------------------------------------------------------------- 共用栈模式（2026-12-12）
++# 抓取流程作为 lite_mcp_server 的工具运行时，栈（bringup/Move/相机/MCP）由本机统一管理、
++# 多个客户端共用：这里**绝不**起第二套栈，也**绝不**杀任何栈进程（原 down() 会 kill -KILL
++# lite_mcp_server 自己）。收工 = park 用过的臂 + 经 MCP gentle_stop 失能电机，栈保持运行。
++def _shared() -> bool:
++    return (os.environ.get("LITE_GRASP_SHARED_STACK") or "").strip().lower() in (
++        "1", "true", "yes", "on")
++
++
++def _shared_up():
++    from . import motion_port as mp
++    rep = {"shared_stack": True, "spawned": {}, "motion_port_mode": _motion_mode()}
++    if _motion_mode() != "mcp":
++        return {**rep, "ok": False,
++                "error": "共用栈模式要求 LITE_MOTION_PORT=mcp（只允许 lite_mcp_server 一个运动写者）"}
++    try:
++        port = mp.get_port()
++        st = port._call_tool("get_status", {})
++        rep["mcp_status"] = {k: (st.get("status") or {}).get(k) for k in ("armed", "mode", "planning")}
++        rep["motion_server_port"] = True
++    except Exception as exc:  # noqa: BLE001
++        return {**rep, "ok": False, "motion_server_port": False,
++                "error": f"lite_mcp_server 不可用：{exc}（共用栈模式不会自己起栈，请先拉起本机栈）"}
++    ok_joints, detail = _joints_ready(10)
++    ok_cam = _camera_ready(10)
++    try:
++        from . import pipeline as _P
++        _P.reset_used_arms()
++    except Exception:  # noqa: BLE001
++        pass
++    return {**rep, "ok": bool(ok_joints and ok_cam), "joints_ready": ok_joints,
++            "joints_detail": detail if not ok_joints else "16 joints fresh",
++            "camera_ready": ok_cam,
++            "hint": "共用栈：不起/不停任何进程；运动前操作员需先在 MCP 上 resume_motors / arm(confirm=true)"}
++
++
++def _shared_down(park_first=True, unload=True, arms=None):
++    from . import motion_port as mp
++    rep = {"shared_stack": True, "killed": 0, "left": 0}
++    park_rep = None
++    if park_first:
++        # 只 park 本会话动过的臂；另外按几何兜底补上"明显抬着"的臂（tip z 高于下垂位，
++        # 失能会脱力下坠）。两者都没有 = 抓取流程没动过臂、臂也在低位 → 不 park（电机可能
++        # 已经被失能，此时去 goto 只会因未 arm 而失败、反而卡住卸力）。
++        park_arms = set(arms or ())
++        high = []
++        try:
++            from .perception import Kin as _Kin
++            _st = mp.get_port().state()
++            for _a in ("left", "right"):
++                _z = float(_Kin(arm=_a).fk(_st[_a])[0][2]) * 1000.0
++                if _z > HIGH_ARM_Z_MM:
++                    high.append({"arm": _a, "tip_z_mm": round(_z, 1)})
++                    park_arms.add(_a)
++        except Exception as exc:  # noqa: BLE001
++            rep["high_probe_error"] = f"{type(exc).__name__}: {exc}"
++            park_arms |= {"left", "right"} if not arms else set()
++        rep["high_arms"] = high
++        if park_arms:
++            try:
++                park_rep = _park_via_mcp(tuple(sorted(park_arms)))
++            except Exception as exc:  # noqa: BLE001
++                park_rep = {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
++        else:
++            park_rep = {"ok": True, "skipped": "本会话没动过臂且两臂都在低位"}
++    rep["park"] = park_rep
++    if park_first and not (park_rep or {}).get("ok"):
++        # park 没到低位就失能 = 臂从高位脱力下坠：停在这里交人处理，不卸力
++        return {**rep, "ok": False, "unloaded": False, "unloaded_verified": False,
++                "error": "park 未完成，未失能电机（避免高位脱力下坠）；先 retreat/人工处理，再调 down"}
++    if not unload:
++        return {**rep, "ok": True, "unloaded": False, "unloaded_verified": None}
++    try:
++        g = mp.get_port()._call_tool("gentle_stop", {"confirm": True}, timeout=120.0)
++    except Exception as exc:  # noqa: BLE001
++        g = {"ok": False, "reason": f"{type(exc).__name__}: {exc}"}
++    motors = g.get("motors") or {}
++    modes = [m for v in motors.values() if isinstance(v, dict) for m in v.values()]
++    verified = bool(g.get("ok")) and bool(modes) and all(str(m).startswith("Reset") for m in modes)
++    rep["relax"] = {"via": "lite_mcp_server.gentle_stop", "ok": g.get("ok"),
++                    "reason": g.get("reason"), "motors": motors, "move": g.get("move")}
++    return {**rep, "ok": bool(g.get("ok")), "unloaded": bool(g.get("ok")),
++            "unloaded_verified": verified,
++            "note": "栈保持运行；继续动臂需 resume_motors(confirm=true)"}
++
++
+ def up(restart=False):
+     """bringup -> 运控 -> 头相机 -> 运动服务，并做就绪检查。约 60 s。"""
++    if _shared():
++        return _shared_up()
+     steps = {}
+     if not WS.exists():
+         return {"ok": False, "error": f"workspace not found: {WS}"}
+@@ -702,6 +790,8 @@
+     栈本来就没起时**不为了 park 去拉起运动服务**：直接跳过 ①③④，只清残留进程，
+     并返回 `already_down=True` / `unloaded_verified=None`（没有桥可校验，不是失败）。
+     """
++    if _shared():
++        return _shared_down(park_first=park_first, unload=unload, arms=arms)
+     procs, alive = _stack_alive_processes()
+     if not alive:
+         # 什么都不用做：没有桥就没有可发的卸力指令，电机保持上次设定（上次收工已置 ZERO_TORQUE）
+--- a/lite_ws/.dsh/skills/lite-grasp/test/test_motion_port.py
++++ b/lite_ws/.dsh/skills/lite-grasp/test/test_motion_port.py
+@@ -58,6 +58,8 @@
+ 
+     def fake_call(name, args, timeout=180.0):
+         seen[name] = args
++        if name == "get_status":
++            return {"ok": True, "status": {"armed": True}}
+         return {"ok": True}
+ 
+     monkeypatch.setattr(port, "_call_tool", fake_call)
+@@ -87,6 +89,42 @@
+     assert seen[1]["opening_m"] == pytest.approx(0.0)
+ 
+ 
++def test_unarmed_server_refuses_motion_without_auto_arm(port, monkeypatch):
++    """2026-12-12：端口不再替操作员 arm；未 arm 时运动/夹爪必须拒绝，且绝不调用 arm。"""
++    from lite_grasp_agent.motion_port import PortError
++    calls = []
++
++    def fake_call(name, args, timeout=180.0):
++        calls.append(name)
++        if name == "get_status":
++            return {"ok": True, "status": {"armed": False}}
++        return {"ok": True}
++
++    monkeypatch.delenv("LITE_MOTION_AUTO_ARM", raising=False)
++    monkeypatch.setattr(port, "_call_tool", fake_call)
++    with pytest.raises(PortError, match="arm"):
++        port.call({"cmd": "open", "arm": "left"})
++    with pytest.raises(PortError, match="arm"):
++        port.call({"cmd": "goto", "arm": "left", "q": [0.0] * 7})
++    assert "arm" not in calls and "set_gripper" not in calls and "move_joints_linear" not in calls
++
++
++def test_auto_arm_only_with_explicit_env(port, monkeypatch):
++    calls = []
++
++    def fake_call(name, args, timeout=180.0):
++        calls.append(name)
++        if name == "get_status":
++            return {"ok": True, "status": {"armed": False}}
++        return {"ok": True}
++
++    monkeypatch.setenv("LITE_MOTION_AUTO_ARM", "1")
++    monkeypatch.setattr(port, "_call_tool", fake_call)
++    monkeypatch.setattr(port, "state", lambda: {"left_gripper_mm": 94.0})
++    port.call({"cmd": "open", "arm": "left"})
++    assert calls[:3] == ["get_status", "arm", "set_gripper"]
++
++
+ def test_pose_is_refused(port):
+     from lite_grasp_agent.motion_port import PortError
+     with pytest.raises(PortError, match="pose"):

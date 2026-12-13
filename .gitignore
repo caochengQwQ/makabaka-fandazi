@@ -1,0 +1,12 @@
+__pycache__/
+*.pyc
+*.pid
+*.log
+*.key
+api.key
+server.crt
+runs/
+logs/
+robot-logs/
+.venv/
+mcp_auth_token.txt

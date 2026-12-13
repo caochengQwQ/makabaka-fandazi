@@ -1,0 +1,2008 @@
+diff -ruN a/lite_ws/src/lite_mcp_server/docs/hackathon_guide.en.md b/lite_ws/src/lite_mcp_server/docs/hackathon_guide.en.md
+--- a/lite_ws/src/lite_mcp_server/docs/hackathon_guide.en.md	2026-12-10 16:33:29.000000000 +0800
++++ b/lite_ws/src/lite_mcp_server/docs/hackathon_guide.en.md	2026-12-12 13:33:13.362770917 +0800
+@@ -484,6 +484,9 @@
+ | Motion | `move_pose_linear` | Straight-line position and slerp orientation | Small moves only |
+ | Motion | `move_pose_global` | MoveIt planning, then re-timing | Asynchronous; large moves |
+ | Gripper | `set_gripper` | Set gripper opening in metres | Used for opening and closing |
++| Robot ops | `gentle_stop` | End of session: settle under damping, then disable both arms' motors | Requires `confirm=true`; stack keeps running |
++| Robot ops | `resume_motors` | One-call resume: motors on, Move enabled, server armed | Requires `confirm=true`; inverse of `gentle_stop`; call again after the smoke test |
++| Robot ops | `circle_square_test` | Official left-circle / right-square smoke test (check/start/status/cancel) | `start` requires `confirm=true`; needs tf2 task target; disables Move and stops an idle session itself |
+ | Policy | `list_policies` | Whitelist, process state, current prompt | See 3.4 |
+ | Policy | `policy_health` | Probe whether the inference server is alive | Poll after launching |
+ | Policy | `launch_policy` | Start a registered policy server | Requires `confirm=true` |
+diff -ruN a/lite_ws/src/lite_mcp_server/docs/hackathon_guide.md b/lite_ws/src/lite_mcp_server/docs/hackathon_guide.md
+--- a/lite_ws/src/lite_mcp_server/docs/hackathon_guide.md	2026-12-10 16:33:29.000000000 +0800
++++ b/lite_ws/src/lite_mcp_server/docs/hackathon_guide.md	2026-12-12 13:33:13.362567667 +0800
+@@ -475,6 +475,9 @@
+ | 运动 | `move_pose_linear` | 位置直线与姿态 slerp | 仅限小范围 |
+ | 运动 | `move_pose_global` | MoveIt 规划后重定时 | 异步执行，适合大范围 |
+ | 夹爪 | `set_gripper` | 设定夹爪开度（米） | 张开与闭合都使用它 |
++| 真机运维 | `gentle_stop` | 收工：纯阻尼落稳后两臂电机失能 | 需要 `confirm=true`；不关栈 |
++| 真机运维 | `resume_motors` | 一键恢复运动：电机使能、Move enable、arm | 需要 `confirm=true`；`gentle_stop` 的反操作；示例跑完后也要再调一次 |
++| 真机运维 | `circle_square_test` | 官方左圆右方冒烟测试（check/start/status/cancel） | `start` 需要 `confirm=true`；运控要用 tf2；会自动 disable Move、stop 空闲会话 |
+ | 策略 | `list_policies` | 白名单、进程状态、当前 prompt | 见 §3.4 |
+ | 策略 | `policy_health` | 探测推理服务是否存活 | 启动后轮询 |
+ | 策略 | `launch_policy` | 启动一个已注册的策略服务 | 需要 `confirm=true` |
+diff -ruN a/lite_ws/src/lite_mcp_server/docs/mcp_usage.md b/lite_ws/src/lite_mcp_server/docs/mcp_usage.md
+--- a/lite_ws/src/lite_mcp_server/docs/mcp_usage.md	2026-12-10 16:33:29.000000000 +0800
++++ b/lite_ws/src/lite_mcp_server/docs/mcp_usage.md	2026-12-12 13:40:38.324869590 +0800
+@@ -43,6 +43,9 @@
+ | 夹爪 | `set_gripper` | - | 走到指定开度（限速斜坡 + 守护） |
+ | 夹爪 | `open_gripper` | - | 全开（不用记行程常量） |
+ | 夹爪 | `close_gripper` | - | 闭合到接触即停，留亚毫米预载 |
++| 真机运维 | `gentle_stop` | ✅ | 收工：停运动 → 纯阻尼落稳 → 两臂电机失能（不关栈） |
++| 真机运维 | `resume_motors` | ✅ | 一键恢复运动：两臂电机使能 → Move enable（FAULT 自动清） → arm |
++| 真机运维 | `circle_square_test` | ✅（start） | 官方左圆右方示例：check / start / status / cancel |
+ | 策略② | `list_policies` | - | 白名单 + 进程状态 + 当前 prompt |
+ | 策略② | `policy_health` | - | 探测 `http://host:port/healthz` |
+ | 策略② | `launch_policy` | ✅ | 按白名单拉起策略服务进程 |
+@@ -50,8 +53,9 @@
+ | 策略② | `set_active_policy` | ✅ | 关节通道交给策略；`name=""` 交还 agent |
+ | 策略② | `set_policy_prompt` | - | 下发子任务描述（openpi `obs["prompt"]`） |
+ 
+-需要 `confirm=true` 的三个：`arm`（让机器人接受运动）、`launch_policy`（占显存）、
+-`set_active_policy`（拿走关节通道）。缺省时返回 `{"ok": false, "reason": "…requires confirm=true…"}`。
++需要 `confirm=true` 的：`arm`（让机器人接受运动）、`launch_policy`（占显存）、
++`set_active_policy`（拿走关节通道）、`gentle_stop`（手臂下沉并失能）、
++`resume_motors`（电机上劲）、`circle_square_test(action="start")`（真机运动）。缺省时返回 `{"ok": false, "reason": "…requires confirm=true…"}`。
+ 
+ ---
+ 
+@@ -525,6 +529,80 @@
+ * **实现**：`PromptBook.set`（线程安全）→ `PolicyActionSource._refill` 调 `feed(prompt=…)`
+   → `OpenPIFeed.__call__` → `obs_builder(prompt=…)` → websocket 推理。装配见 `call_policy_tools/README.md`。
+ 
++### 2.7 真机运维：收工与冒烟测试
++
++这三个工具直接操作真机栈（调用公开 ROS 服务、用 `ros2 run` 跑官方示例），不经过本节点的 30 Hz 流。
++实现见 `service_as_policy/robot_ops.py`。
++
++**多人共用时的规则**（同一台服务器、同一台机器人）：
++
++* 这三个工具会阻塞几秒到几十秒，在工作线程里跑，**不会卡住**其他客户端的 `get_status` / `move_*`；
++* `resume_motors`、`circle_square_test(check/start)` **同一时间只跑一个**，第二个直接返回
++  `ok:false`（"… is still running"），不排队；
++* 运维操作进行中（以及示例在跑时），任何客户端的 `arm`、`move_*`、`set_gripper` / `open_gripper` / `close_gripper`
++  都会被拒绝（返回 `ok:false` 和原因），只读工具照常可用；`resume_motors` 开头先 `stop` 本节点的流，
++  上劲、清故障、Move enable 全部完成并确认授权后才 `arm`——所以不会出现"授权还没好就下发目标"；
++* `gentle_stop` 不排队、随时可调：正在跑的 `resume_motors` / 示例 `start` 会在下一个上劲步骤前发现并中止；
++  它会停掉**所有人**的运动——约定好由谁收工；
++* 状态衔接：
++
++  | 调用之后 | 电机 | Move | 本节点 |
++  |---|---|---|---|
++  | `gentle_stop` | Reset | STANDBY（未授权；失能毛刺造成的越界 FAULT 已清） | stop |
++  | `resume_motors` | Run | 已 enable（没有目标时 DWELL，属正常） | arm（`arm_session=true`） |
++  | `circle_square_test` check / 示例结束 | 不变 / Run | 已授权 STANDBY（disable） | 空闲 arm 会被 stop |
++
++  所以：`gentle_stop` 之后要动 → `resume_motors`；示例跑完之后要用 `move_*` → 再 `resume_motors`。
++* 主动停机/上劲会写 `~/.cache/lite-robot/motors_{disabled,enabled}_intent`，
++  供 `reports/motor_watchdog.py` 区分「主动停机」和「电机意外掉 Reset」。
++
++#### `gentle_stop(confirm=False, settle_timeout_s=45.0, settle_eps_rad=0.01, force=False)`
++
++* **用途**：温和收工。依次：取消正在跑的 `circle_square_test` → 本节点 `stop` →
++  `/lite_move_controller/disable` → `/lite_bridge/standby`（MIT 组 HOLD 纯阻尼，手臂缓慢下沉）→
++  等臂关节 1 s 内变化 < `settle_eps_rad` → `/LiteLeftArm`、`/LiteRightArm` 的 `set_enabled false` →
++  被动监听 CAN（`candump`）读回各电机模式 → 若 Move 因失能瞬间的坏读数进了「实测关节越界」FAULT
++  （真机实测左臂失能那一帧会被解成 `left_elbow_pitch≈11.25`），顺手 `clear_fault`。
++* **返回**：`{ok, steps:[...], settle:{settled, detail}, motors:{can0:{"11":"Reset",...}, can1:{...}}, move:{...}, note}`。
++* **局限**：阻塞到落稳（通常 10–20 s，最长 `settle_timeout_s`）；超时未落稳时**不失能**、返回 `ok:false`
++  （电机仍在纯阻尼），除非 `force=true`（手臂可能下坠，需要有人扶）；**不关栈**，结束后用
++  `tools/safe_stop.sh -y`；不是急停，断电才是。
++* **倾向**：真机会话结束、断电或 `safe_stop` 之前；操作员要求把手臂放下、松劲时。
++
++#### `resume_motors(confirm=False, arm_session=True)`
++
++* **用途**：`gentle_stop` 的反操作，一键恢复运动，不用回主控敲命令。依次：桥仲裁若卡在 FAULT（断电 / CAN 掉线后会这样）先 `/lite_bridge/clear_fault` →
++  两臂 `set_enabled true`（电机立刻上劲）→
++  Move 若在 FAULT 先 `clear_fault` → `/lite_move_controller/enable`（重新锁定桥的数据源并切回 TRACKING；
++  enable 后立刻 FAULT 会自动 `clear_fault` 重试，最多 3 次）→ CAN 确认 16 个电机都是 Run →
++  `arm_session=true` 且本节点未 arm 时，先 `stop` 丢掉 disarm 前残留的旧轨迹（否则重新 arm 会把旧终点当阶跃发出），再 `arm`。
++* **返回**：`{ok, armed, steps:[...], motors:{...}, move:{state_name, state_detail, bridge_authorized, bridge_mode_name}, note}`。
++* **局限**：电机在当前姿态（通常是下垂）上劲，长时间保持会发热；本身不让手臂运动；`circle_square_test`
++  正在跑、另一个运维操作在跑或策略生效时拒绝；期间有人调 `gentle_stop` 会中止；结束时 Move 是已 enable 状态
++  （DWELL），`circle_square_test` 会自己把它调回 STANDBY。
++* **倾向**：`gentle_stop` 之后、或电机掉回 Reset 之后，要继续用 `move_joints_linear` / `move_pose_*` 之前。
++
++#### `circle_square_test(action="status", confirm=False, duration_s=20.0, speed=0.01, enable_gripper=True, enable_motors=True)`
++
++* **用途**：管理官方示例 `lite_move_controller run_circle_square.py`（左臂画圆、右臂画圆角方）。
++  * 启动前自动把 Move 调到示例要求的「已授权 MIT STANDBY」：`resume_motors` 之后 Move 是 DWELL（已 enable），
++    示例会拒绝，所以先 `disable`；`start` 还会顺带清桥/Move 的故障并重新拿授权（enable 再 disable）；
++  * 本节点若处于 arm 且空闲（没有轨迹、没有规划请求），先 `stop` 交出写入权（示例要独占写入）；
++    还在跑轨迹时拒绝；
++  * `action="check"`：`--check-only`，手臂不动，同步返回结果（会把 Move disable 到 STANDBY 保持姿态；遇到 FAULT 只报告，不清）；
++  * `action="start"`：需要 `confirm=true`；`enable_motors=true` 时先对两臂 `set_enabled true`
++    （真机上遇到过电机自己回到 Reset、示例 enable 成功但手臂不动），再后台启动；
++  * `action="status"`：是否在跑、退出码、日志尾部、日志与 CSV 路径；
++  * `action="cancel"`：发 Ctrl+C，示例自己 disable Move。
++* **返回**：`{ok, running, exit, log_tail, job:{pid, elapsed_s, params, log_path, stats_path}}`；
++  `start` 额外返回 `expected_runtime_s`（约 30 s 预摆位 + `duration_s`）。
++* **局限**：运控必须以 `task_target_format:=tf2` 启动（`legacy` 下示例会拒绝；而 `move_pose_linear`
++  需要 `legacy`，两者互斥）；策略生效、本节点还在跑轨迹、或另一个运维操作在跑时拒绝；示例结束后 Move 是
++  disable 状态，接着用 `move_*` 前先 `resume_motors`；
++  `speed ≤ 0.08`、`duration_s ≤ 120`，同一时间只跑一个；不报告跟踪精度（CSV 的末端反馈列为空）。
++* **倾向**：刚起好真机栈时做冒烟验证，或作为已知可用的演示动作。顺序：`check` → 低速短跑 `start`
++  （`duration_s=20, speed=0.01`）→ 轮询 `status` → 再考虑正式跑（`duration_s=45, speed=0.08`）。
++
+ ---
+ 
+ ## 3. 典型配方
+diff -ruN a/lite_ws/src/lite_mcp_server/service_as_policy/grasp_tools.py b/lite_ws/src/lite_mcp_server/service_as_policy/grasp_tools.py
+--- a/lite_ws/src/lite_mcp_server/service_as_policy/grasp_tools.py	1970-01-01 08:00:00.000000000 +0800
++++ b/lite_ws/src/lite_mcp_server/service_as_policy/grasp_tools.py	2026-12-12 15:01:51.553519165 +0800
+@@ -0,0 +1,423 @@
++"""lite-grasp skill → MCP tools (grasp_*), run against the shared robot stack.
++
++The grasp skill's only sanctioned entry point is ``<skill>/scripts/run_grab_flow.sh <step>``
++(preflight gate, flow gate, every safety criterion). Each tool here runs exactly one step of
++that script in a child process, so:
++
++* a crash or hang in the grasp code cannot take this server down;
++* the flow gate (``gate_refused``, exit 7) and preflight gate (exit 3/4/5/6) stay authoritative —
++  nothing here re-implements or bypasses them;
++* motion goes back through *this* server (``LITE_MOTION_PORT=mcp``) — one writer to Move.
++
++Shared-stack environment forced on every child (see the skill's stack.py / perception.py):
++
++* ``LITE_GRASP_SHARED_STACK=1`` — ``up`` never spawns a stack, ``down`` never kills processes
++  (it parks the used arms, then calls this server's ``gentle_stop``);
++* ``LITE_GRASP_NO_SPAWN=1`` — the legacy 50 Hz ``motion_service`` (a second writer) never starts;
++* ``LITE_GRASP_NO_CAM_RESTART=1`` — the head RealSense shared with other clients is never killed;
++* ``LITE_WRIST_SOURCE=ros`` — wrist frames come from the usb_cam topics (devices are owned by
++  ``reports/wrist_cams.sh``);
++* no ``DISPLAY`` — gates never block on a desktop dialog nobody can see; they refuse instead.
++
++The server's own ``arm`` gate is not bypassed: the child refuses to move unless an operator has
++already called ``arm(confirm=true)`` (``resume_motors`` arms too).
++"""
++
++from __future__ import annotations
++
++import json
++import os
++import re
++import subprocess
++import threading
++import time
++from pathlib import Path
++from typing import Any
++
++_LOCK = threading.Lock()
++_STATE: dict[str, Any] = {"step": None, "started": None}
++
++EXIT_MEANING = {
++    0: "ok",
++    2: "usage error",
++    3: "ROS domain not confirmed (preflight)",
++    4: "preflight gate refused (domain / calibration record / boot)",
++    5: "calibration required: run the lite-camera-calibration skill first",
++    6: "CAN bus not ready (can0/can1 down)",
++    7: "gate_refused: this step is not allowed now; follow next_allowed",
++}
++MAX_IMAGES = 4
++_IMG_RE = re.compile(r"\.(jpe?g|png)$", re.IGNORECASE)
++
++
++# ---------------------------------------------------------------- discovery
++def skill_dir() -> Path | None:
++    """Locate the lite-grasp skill package (env override, else <LITE_WS>/.dsh/skills/lite-grasp)."""
++    cands = []
++    if os.environ.get("LITE_GRASP_PKG"):
++        cands.append(Path(os.environ["LITE_GRASP_PKG"]))
++    if os.environ.get("LITE_WS"):
++        cands.append(Path(os.environ["LITE_WS"]) / ".dsh" / "skills" / "lite-grasp")
++    here = Path(__file__).resolve()
++    for parent in here.parents:
++        if (parent / ".dsh" / "skills" / "lite-grasp").is_dir():
++            cands.append(parent / ".dsh" / "skills" / "lite-grasp")
++            break
++    for c in cands:
++        if (c / "scripts" / "run_grab_flow.sh").is_file():
++            return c
++    return None
++
++
++def enabled() -> bool:
++    if (os.environ.get("LITE_MCP_GRASP") or "1").strip().lower() in ("0", "false", "no", "off"):
++        return False
++    return skill_dir() is not None
++
++
++def _ws_dir(skill: Path) -> Path:
++    if os.environ.get("LITE_WS"):
++        return Path(os.environ["LITE_WS"])
++    for parent in skill.parents:
++        if (parent / "src").is_dir() and (parent / "install").is_dir():
++            return parent
++    return skill.parent
++
++
++def _child_env(motion_url: str) -> dict[str, str]:
++    env = dict(os.environ)
++    for k in ("DISPLAY", "WAYLAND_DISPLAY", "http_proxy", "https_proxy", "all_proxy",
++              "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY"):
++        env.pop(k, None)
++    env.update({
++        "LITE_MOTION_PORT": "mcp",
++        "LITE_MOTION_URL": motion_url,
++        "LITE_GRASP_SHARED_STACK": "1",
++        "LITE_GRASP_NO_SPAWN": "1",
++        "LITE_GRASP_NO_CAM_RESTART": "1",
++        "LITE_GRASP_HIDE_MOTION": "1",
++        "LITE_WRIST_SOURCE": "ros",
++        "LITE_DA_PROBE": env.get("LITE_DA_PROBE", "0"),
++    })
++    env.pop("LITE_MOTION_AUTO_ARM", None)          # never let a child arm on the operator's behalf
++    env.pop("LITE_PREFLIGHT_AUTOMATION", None)     # no `ensure --domain N` bypass from here
++    return env
++
++
++# ---------------------------------------------------------------- output parsing
++def _parse_lines(text: str) -> list[Any]:
++    out = []
++    for line in text.splitlines():
++        s = line.strip()
++        if s.startswith("{") or s.startswith("["):
++            try:
++                out.append(json.loads(s))
++                continue
++            except Exception:  # noqa: BLE001  grab_flow truncates long JSON lines at 4-6 KB
++                out.append({"_truncated_json": s[:1500]})
++    return out
++
++
++def _merge(objs: list[Any]) -> dict[str, Any]:
++    merged: dict[str, Any] = {}
++    for o in objs:
++        if isinstance(o, dict):
++            merged.update(o)
++    return merged
++
++
++def _image_paths(obj: Any, found: list[str]) -> None:
++    if isinstance(obj, dict):
++        for v in obj.values():
++            _image_paths(v, found)
++    elif isinstance(obj, (list, tuple)):
++        for v in obj:
++            _image_paths(v, found)
++    elif isinstance(obj, str) and _IMG_RE.search(obj) and obj not in found:
++        if os.path.isfile(obj):
++            found.append(obj)
++
++
++def _image_blocks(paths: list[str], max_width: int) -> tuple[list[Any], list[dict[str, Any]]]:
++    from .images import process_jpeg
++    from .mcp_compat import image_content
++
++    blocks, meta = [], []
++    for p in paths[:MAX_IMAGES]:
++        try:
++            data = Path(p).read_bytes()
++            img = process_jpeg(data, max_width=max_width, quality=80)
++            blocks.append(image_content(img.data, fmt="jpeg"))
++            meta.append({"path": p, "width": img.width, "height": img.height,
++                         "source_width": img.source_width, "source_height": img.source_height})
++        except Exception as exc:  # noqa: BLE001
++            meta.append({"path": p, "error": f"{type(exc).__name__}: {exc}"})
++    return blocks, meta
++
++
++# ---------------------------------------------------------------- runner
++def run_step(argv: list[str], *, motion_url: str, timeout_s: float = 600.0,
++             images: bool = True, max_width: int = 1280) -> list[Any]:
++    """Run ``run_grab_flow.sh <argv...>`` once and return [text_json, image...]."""
++    skill = skill_dir()
++    if skill is None:
++        return [json.dumps({"ok": False, "reason": "lite-grasp skill not found "
++                            "(set LITE_GRASP_PKG or LITE_WS)"}, ensure_ascii=False)]
++    if not _LOCK.acquire(blocking=False):
++        return [json.dumps({
++            "ok": False,
++            "reason": f"another grasp step is running ({_STATE['step']}, started "
++                      f"{time.time() - (_STATE['started'] or time.time()):.0f}s ago); "
++                      "one step at a time"}, ensure_ascii=False)]
++    started = time.monotonic()
++    _STATE.update(step=argv[0] if argv else None, started=time.time())
++    try:
++        cmd = ["bash", str(skill / "scripts" / "run_grab_flow.sh"), *argv]
++        try:
++            proc = subprocess.run(cmd, cwd=str(_ws_dir(skill)), env=_child_env(motion_url),
++                                  capture_output=True, text=True, timeout=timeout_s,
++                                  stdin=subprocess.DEVNULL)
++            rc, out, err = proc.returncode, proc.stdout, proc.stderr
++        except subprocess.TimeoutExpired as exc:
++            rc = -1
++            out = exc.stdout.decode() if isinstance(exc.stdout, bytes) else (exc.stdout or "")
++            err = (exc.stderr.decode() if isinstance(exc.stderr, bytes) else (exc.stderr or "")) + \
++                f"\n[grasp_tools] step timed out after {timeout_s:.0f}s and was killed"
++    finally:
++        _STATE.update(step=None, started=None)
++        _LOCK.release()
++
++    objs = _parse_lines(out)
++    result = _merge(objs)
++    payload: dict[str, Any] = {
++        "ok": bool(rc == 0 and result.get("ok", True) is not False and "error" not in result),
++        "step": argv[0] if argv else None,
++        "exit_code": rc,
++        "exit_meaning": EXIT_MEANING.get(rc, "step failed" if rc else "ok"),
++        "elapsed_s": round(time.monotonic() - started, 1),
++        "result": result,
++    }
++    if len(objs) > 1:
++        payload["outputs"] = objs
++    tail = [ln for ln in err.splitlines() if ln.strip() and not ln.startswith("[INFO]")][-25:]
++    if tail:
++        payload["log_tail"] = tail
++    if not objs and out.strip():
++        payload["stdout_tail"] = out.strip().splitlines()[-25:]
++    blocks: list[Any] = []
++    if images:
++        paths: list[str] = []
++        _image_paths(objs, paths)
++        if paths:
++            blocks, meta = _image_blocks(paths, max_width)
++            payload["images"] = meta
++            if len(paths) > MAX_IMAGES:
++                payload["images_omitted"] = paths[MAX_IMAGES:]
++    return [json.dumps(payload, ensure_ascii=False, default=str), *blocks]
++
++
++def flow_status() -> dict[str, Any]:
++    """Read-only: flow state, preflight record, running step, skill location."""
++    skill = skill_dir()
++    if skill is None:
++        return {"ok": False, "reason": "lite-grasp skill not found"}
++    ws = _ws_dir(skill)
++    state_p = Path(os.environ.get("LITE_FLOW_STATE") or ws / ".grab_state.json")
++    pf_p = Path(os.environ.get("LITE_PREFLIGHT_FILE") or ws / "grasp_runs" / "preflight.json")
++    sid_p = ws / "grasp_runs" / ".current_session"
++
++    def _read(p: Path) -> Any:
++        try:
++            return json.loads(p.read_text())
++        except Exception as exc:  # noqa: BLE001
++            return {"missing": str(p), "error": type(exc).__name__}
++
++    st = _read(state_p)
++    out = {
++        "ok": True,
++        "skill": str(skill),
++        "running_step": _STATE["step"],
++        "flow_state_file": str(state_p),
++        "flow": st.get("flow") if isinstance(st, dict) else None,
++        "target": st.get("target") if isinstance(st, dict) else None,
++        "arm": st.get("arm") if isinstance(st, dict) else None,
++        "strategy": st.get("strategy") if isinstance(st, dict) else None,
++        "preflight": _read(pf_p),
++        "session": sid_p.read_text().strip() if sid_p.is_file() else None,
++        "chain": "up -> detect -> plan -> demo -> tri -> pre -> grasp -> place|place_block -> down "
++                 "(any ok=false -> only retreat/down; detect/tri may be retaken)",
++    }
++    return out
++
++
++def _j(v: Any) -> str:
++    return json.dumps(v, ensure_ascii=False, separators=(",", ":"))
++
++
++# ---------------------------------------------------------------- registration
++def register(app: Any, *, motion_url: str) -> None:  # noqa: C901 - one tool per flow step
++    """Register grasp_* tools on the FastMCP app."""
++
++    async def _run(argv: list[str], timeout_s: float = 600.0, images: bool = True) -> list[Any]:
++        import anyio
++
++        return await anyio.to_thread.run_sync(
++            lambda: run_step(argv, motion_url=motion_url, timeout_s=timeout_s, images=images))
++
++    @app.tool()
++    def grasp_flow_status() -> dict[str, Any]:
++        """Read-only status of the lite-grasp flow: current step state, target, chosen arm/strategy,
++        last preflight record and whether a step is running.
++
++        Use first in a grasp session, and after any failure to see which steps next_allowed permits.
++        The SKILL.md of lite-grasp (<ws>/.dsh/skills/lite-grasp/SKILL.md) defines the procedure
++        and acceptance criteria; read it before driving the flow.
++        """
++        return flow_status()
++
++    @app.tool()
++    async def grasp_preflight() -> list[Any]:
++        """Run the grasp start gate (SKILL §0.-1) without moving anything: ROS domain, the 8-item
++        calibration check of lite-camera-calibration §0.5, and CAN can0/can1 up at 1 Mbps.
++
++        exit_code 5 = calibration missing/invalid -> calibrate first (the grasp flow refuses every
++        step until it passes); 6 = CAN not up; 3/4 = domain/record problem.
++        """
++        import anyio
++
++        skill = skill_dir()
++        if skill is None:
++            return [_j({"ok": False, "reason": "lite-grasp skill not found"})]
++
++        def _pf() -> list[Any]:
++            p = subprocess.run(["bash", str(skill / "scripts" / "preflight.sh"), "ensure", "--phase", "detect"],
++                               cwd=str(_ws_dir(skill)), env=_child_env(motion_url),
++                               capture_output=True, text=True, timeout=120, stdin=subprocess.DEVNULL)
++            objs = _parse_lines(p.stdout)
++            return [_j({"ok": p.returncode == 0, "exit_code": p.returncode,
++                        "exit_meaning": EXIT_MEANING.get(p.returncode, "failed"),
++                        "result": _merge(objs) or p.stdout.strip()[-800:],
++                        "log_tail": [ln for ln in p.stderr.splitlines() if ln.strip()][-20:]})]
++
++        return await anyio.to_thread.run_sync(_pf)
++
++    @app.tool()
++    async def grasp_up() -> list[Any]:
++        """Flow step ⓪: start a grasp session on the shared stack (never spawns or restarts any
++        process here). Checks lite_mcp_server, 16 fresh joints and the head camera, archives the
++        previous session's flow files and resets the used-arm record.
++
++        Prerequisite for motion later: the operator calls resume_motors(confirm=true) (or arm) after
++        checking the workspace; grasp steps refuse to move an unarmed server.
++        """
++        return await _run(["up"], timeout_s=180)
++
++    @app.tool()
++    async def grasp_detect(tag: str, bbox: list[int] | None = None) -> list[Any]:
++        """Flow step ①: head-camera detection. Without bbox: freezes one head frame and returns it
++        (look at the image, then call again with bbox=[x0,y0,x1,y1] in pixels of that frame).
++        With bbox: back-projects the box, fits the table, writes the target (xy is only an initial
++        guess; tri overrides it). tag names the object, e.g. "eggplant".
++        """
++        argv = ["detect", tag] + ([_j([int(v) for v in bbox])] if bbox else [])
++        return await _run(argv, timeout_s=120)
++
++    @app.tool()
++    async def grasp_plan() -> list[Any]:
++        """Flow step ②: choose the arm only (same-side first, compares pre-pose IK). Does not move.
++        no_feasible_combo is terminal: report the blocking axis/margin, do not shift coordinates."""
++        return await _run(["plan"], timeout_s=180)
++
++    @app.tool()
++    async def grasp_demo() -> list[Any]:
++        """Flow step ③: move ONLY the chosen arm to its observation pose and return a wrist image.
++        Moves the robot (server must be armed). Pass criterion: converged or err<0.08 & stable<0.015."""
++        return await _run(["demo"], timeout_s=240)
++
++    @app.tool()
++    async def grasp_tri(uv: list[float], baseline_mm: float = 60.0, mask: list[list[float]] | None = None,
++                        steps: int | None = None, patch: int | None = None) -> list[Any]:
++        """Flow step ④: wrist-camera triangulation of the target pixel uv=[u,v] (from the demo wrist
++        image). Moves the arm sideways in small steps (total baseline_mm, default 60) and overrides
++        ONLY the target xy. mask = target outline polygon [[u,v],...] (or two bbox corners) — strongly
++        recommended so table corners are excluded. Gate: ray_gap<=20 mm and match>=0.5; failing tri
++        does not overwrite the target and may be retaken.
++        """
++        argv = ["tri", _j([float(uv[0]), float(uv[1])]), f"{float(baseline_mm):g}"]
++        if mask:
++            argv += ["--mask", _j(mask)]
++        if steps:
++            argv += ["--steps", str(int(steps))]
++        if patch:
++            argv += ["--patch", str(int(patch))]
++        return await _run(argv, timeout_s=360)
++
++    @app.tool()
++    async def grasp_pre() -> list[Any]:
++        """Flow step ⑤: move to the pre-grasp pose of the corrected target (requires tri_ok and
++        xy_source=triangulate; pass: err<=20 mm). Returns a wrist image for the grasp uv."""
++        return await _run(["pre"], timeout_s=300)
++
++    @app.tool()
++    async def grasp_grasp(uv: list[float], exclude: list[int] | None = None) -> list[Any]:
++        """Flow steps ⑥⑦: lateral correction -> contact-guarded descent -> close -> lift check, in one
++        call. uv=[u,v] is the target centre in the pre wrist image; exclude=[x0,y0,x1,y1] is the
++        gripper-body box you identified in that image (SKILL §2.4) so detection ignores the gripper.
++        Pass: |lateral|<=4 mm, 15<held_mm<78, consistent at +40/+90 mm. On ok=false only retreat/down.
++        """
++        argv = ["grasp", _j([float(uv[0]), float(uv[1])])]
++        if exclude:
++            argv += ["--exclude", _j([int(v) for v in exclude])]
++        return await _run(argv, timeout_s=420)
++
++    @app.tool()
++    async def grasp_place(bbox: list[int], ext_y: float | None = None, rim_z: float | None = None,
++                          dry: bool = True, drop: bool = False) -> list[Any]:
++        """Flow step ⑧: drop the held object into a container framed by bbox=[x0,y0,x1,y1] (head image
++        pixels covering the whole inner floor). ALWAYS run with dry=true first (judgement only, no
++        motion, no flow record); then dry=false to execute. Pass: inside_frac>=0.85, margin>=0.1,
++        z_high<=0.66. ext_y = object extent along y (m, default 0.04); rim_z = container rim height.
++        """
++        argv = ["place", _j([int(v) for v in bbox])]
++        if ext_y is not None or rim_z is not None:
++            argv.append(f"{float(ext_y if ext_y is not None else 0.04):g}")
++        if rim_z is not None:
++            argv.append(f"{float(rim_z):g}")
++        if dry:
++            argv.append("--dry")
++        if drop:
++            argv.append("--drop")
++        return await _run(argv, timeout_s=360)
++
++    @app.tool()
++    async def grasp_place_block(x: float, y: float, z_base: float, hover: float | None = None,
++                                gap: float | None = None, dry: bool = False,
++                                hover_only: bool = False) -> list[Any]:
++        """Flow step ⑧': stack the held object on another object whose top is at z_base (m), at world
++        x,y (must come from wrist-chain measurement, not the head camera). Contact descent, gentle
++        release, lift. dry=true judges only; hover_only=true stops above the target (no flow record).
++        """
++        argv = ["place_block", _j({"x": float(x), "y": float(y)}), f"{float(z_base):g}"]
++        if hover is not None:
++            argv += ["--hover", f"{float(hover):g}"]
++        if gap is not None:
++            argv += ["--gap", f"{float(gap):g}"]
++        if dry:
++            argv.append("--dry")
++        if hover_only:
++            argv.append("--hover-only")
++        return await _run(argv, timeout_s=360)
++
++    @app.tool()
++    async def grasp_retreat() -> list[Any]:
++        """The only allowed move after a failed step: rise vertically to SAFE z, move back along +y,
++        then return to demo (SKILL §0.4)."""
++        return await _run(["retreat"], timeout_s=240)
++
++    @app.tool()
++    async def grasp_down() -> list[Any]:
++        """Finish the grasp session (call before ending whenever arms moved): park ONLY the used arms
++        (demo -> hang), then disable the motors through this server's gentle_stop. The stack keeps
++        running for other clients. Pass: unloaded_verified=true. Motion afterwards needs
++        resume_motors(confirm=true)."""
++        return await _run(["down"], timeout_s=300, images=False)
+diff -ruN a/lite_ws/src/lite_mcp_server/service_as_policy/mcp_server.py b/lite_ws/src/lite_mcp_server/service_as_policy/mcp_server.py
+--- a/lite_ws/src/lite_mcp_server/service_as_policy/mcp_server.py	2026-12-10 16:33:29.000000000 +0800
++++ b/lite_ws/src/lite_mcp_server/service_as_policy/mcp_server.py	2026-12-12 15:02:12.331488286 +0800
+@@ -7,9 +7,12 @@
+ 
+ from __future__ import annotations
+ 
++import functools
+ from typing import Any, Mapping, Sequence
+ 
+-from . import camera_tools, depth_tools, tools
++import anyio
++
++from . import camera_tools, depth_tools, robot_ops, tools
+ from .runtime import AgentRuntime
+ 
+ 
+@@ -57,6 +60,9 @@
+ 
+         Use once per session, after the operator confirms the workspace is clear.
+         """
++        blocked = robot_ops.motion_block_reason("arm")
++        if blocked:
++            return {"ok": False, "reason": blocked}
+         return tools.arm(runtime, confirm=confirm)
+ 
+     @app.tool()
+@@ -178,6 +184,9 @@
+         Use for most joint-space motions: pre-positioning, retract, returning to a
+         known posture.
+         """
++        blocked = robot_ops.motion_block_reason("move_joints_linear")
++        if blocked:
++            return {"ok": False, "reason": blocked}
+         return tools.move_joints_linear(
+             runtime,
+             positions=positions,
+@@ -213,6 +222,9 @@
+         Use for fine positioning, servoing to an object, small approach/retreat offsets.
+         Prefer move_pose_global for larger or obstacle-sensitive moves.
+         """
++        blocked = robot_ops.motion_block_reason("move_pose_linear")
++        if blocked:
++            return {"ok": False, "reason": blocked}
+         return tools.move_pose_linear(
+             runtime, arm, x, y, z, qx, qy, qz, qw,
+             speed_scale=speed_scale, duration_s=duration_s, expires_s=expires_s,
+@@ -253,6 +265,9 @@
+         move_pose_linear for a few centimetres and move_joints_linear when joint values
+         are already known.
+         """
++        blocked = robot_ops.motion_block_reason("move_pose_global")
++        if blocked:
++            return {"ok": False, "reason": blocked}
+         return tools.move_pose_global(
+             runtime, arm, x, y, z, qx, qy, qz, qw,
+             speed_scale=speed_scale, duration_s=duration_s, expires_s=expires_s,
+@@ -271,6 +286,9 @@
+ 
+         Use when you want a specific opening; use close_gripper to grasp an object.
+         """
++        blocked = robot_ops.motion_block_reason("set_gripper")
++        if blocked:
++            return {"ok": False, "reason": blocked}
+         return tools.set_gripper(runtime, arm=arm, opening_m=opening_m)
+ 
+     @app.tool()
+@@ -282,6 +300,9 @@
+ 
+         Use to release an object or before approaching a new one.
+         """
++        blocked = robot_ops.motion_block_reason("open_gripper")
++        if blocked:
++            return {"ok": False, "reason": blocked}
+         return tools.open_gripper(runtime, arm=arm)
+ 
+     @app.tool()
+@@ -297,9 +318,112 @@
+ 
+         Use to pick an object or to check whether something is between the jaws.
+         """
++        blocked = robot_ops.motion_block_reason("close_gripper")
++        if blocked:
++            return {"ok": False, "reason": blocked}
+         return tools.close_gripper(runtime, arm=arm, min_opening_m=min_opening_m)
+ 
+     # ------------------------------------------------------------------
++    # Robot-side operations: gentle shutdown and the circle/square smoke test
++    # 中文：真机收工（落稳 + 失能）与官方左圆右方示例；都要求 confirm=true 才动真机。
++    # 它们会阻塞几秒到几十秒：放到工作线程里跑，免得卡住其他客户端（同步工具会占住事件循环）。
++    # ------------------------------------------------------------------
++    async def _in_thread(fn: Any, /, **kwargs: Any) -> dict[str, Any]:
++        return await anyio.to_thread.run_sync(functools.partial(fn, runtime, **kwargs))
++
++    @app.tool()
++    async def gentle_stop(
++        confirm: bool = False,
++        settle_timeout_s: float = 45.0,
++        settle_eps_rad: float = 0.01,
++        force: bool = False,
++    ) -> dict[str, Any]:
++        """Lower the real arms under damping, then disable the motors; needs confirm=true.
++
++        Cancels a running circle_square_test, stops this server's stream, disables
++        lite_move_controller, switches the bridge to standby (pure-damping HOLD), waits
++        until the arm joints settle, calls set_enabled false on both arms, reads the
++        motor modes back from CAN and clears the spurious out-of-range Move FAULT that
++        the motor-disable frame can raise. Pre-empts a running resume_motors /
++        circle_square_test start between their steps.
++
++        Limitations: takes until settled (usually 10-20 s, at most settle_timeout_s); if
++        the arms do not settle the motors stay enabled and ok=false unless force=true (the
++        arms may then drop); it stops motion for every client; the ROS stack keeps
++        running (tools/safe_stop.sh shuts it down); motion needs resume_motors afterwards;
++        not an emergency stop - cutting power is.
++
++        Use when a hardware session ends, before safe_stop or power-off, or whenever the
++        operator wants the arms lowered and limp.
++        """
++        return await _in_thread(
++            robot_ops.gentle_stop,
++            confirm=confirm,
++            settle_timeout_s=settle_timeout_s,
++            settle_eps_rad=settle_eps_rad,
++            force=force,
++        )
++
++    @app.tool()
++    async def resume_motors(confirm: bool = False, arm_session: bool = True) -> dict[str, Any]:
++        """Undo gentle_stop in one call: motors on, Move enabled, server armed; needs confirm=true.
++
++        Clears a bridge arbitration FAULT (power cut / CAN dropout), calls set_enabled
++        true on both arms, clears a Move FAULT if present, enables
++        lite_move_controller (re-locks the bridge and switches it to TRACKING; a FAULT
++        right after enable is cleared and retried up to 3 times), checks on CAN that all
++        16 motors are Run, then arms this server when arm_session=true (dropping any stale
++        trajectory left from before a disarm). Move ends enabled (DWELL until targets).
++
++        Limitations: motors become stiff at the current pose immediately and heat up when
++        holding for long; it does not move the arms; refused during a circle_square_test
++        run, while another robot operation runs or while a policy is active; aborts if
++        gentle_stop is called meanwhile.
++
++        Use when resuming motion after gentle_stop or after the motors dropped to Reset,
++        right before move_joints_linear / move_pose_* calls.
++        """
++        return await _in_thread(robot_ops.resume_motors, confirm=confirm, arm_session=arm_session)
++
++    @app.tool()
++    async def circle_square_test(
++        action: str = "status",
++        confirm: bool = False,
++        duration_s: float = 20.0,
++        speed: float = 0.01,
++        enable_gripper: bool = True,
++        enable_motors: bool = True,
++    ) -> dict[str, Any]:
++        """Run the official left-circle / right-square smoke test (run_circle_square.py).
++
++        action="check": --check-only, no motion, returns the result. action="start" (needs
++        confirm=true): re-enables both arms' motors when enable_motors=true, then runs about
++        30 s of slow pre-pose plus duration_s of drawing in the background. action="status":
++        running flag, exit code, log tail. action="cancel": Ctrl+C, the example disables Move.
++        check/start first bring Move to the authorised STANDBY the example needs (disable
++        an enabled Move, e.g. after resume_motors; start also clears faults) and stop this
++        server's idle stream if armed, so the example is the only writer.
++
++        Limitations: lite_move_controller must run with task_target_format:=tf2 (which in
++        turn breaks move_pose_linear); refused while a policy is active, while this server
++        still runs a trajectory, or while another robot operation runs; afterwards Move is
++        disabled, so call resume_motors before move_* tools; speed <= 0.08, duration_s <=
++        120, one run at a time; tracking accuracy is not reported.
++
++        Use to validate a freshly started hardware stack or as a known-good demo: check
++        first, then a short slow start, then poll status.
++        """
++        return await _in_thread(
++            robot_ops.circle_square_test,
++            action=action,
++            confirm=confirm,
++            duration_s=duration_s,
++            speed=speed,
++            enable_gripper=enable_gripper,
++            enable_motors=enable_motors,
++        )
++
++    # ------------------------------------------------------------------
+     # Cameras: what the scene looks like (registered only when wired)
+     # ------------------------------------------------------------------
+     frames = getattr(runtime, "frames", None)
+@@ -319,6 +443,20 @@
+     if policy_tools is not None:
+         _register_policy_tools(app, policy_tools)
+ 
++    # ------------------------------------------------------------------
++    # Grasp skill (lite-grasp run_grab_flow.sh steps, shared stack)
++    # ------------------------------------------------------------------
++    from . import grasp_tools
++
++    if grasp_tools.enabled():
++        import os
++
++        grasp_tools.register(
++            app,
++            motion_url=os.environ.get("LITE_MOTION_URL")
++            or f"http://127.0.0.1:{os.environ.get('LITE_MCP_PORT', '8765')}/mcp",
++        )
++
+     return app
+ 
+ 
+diff -ruN a/lite_ws/src/lite_mcp_server/service_as_policy/robot_ops.py b/lite_ws/src/lite_mcp_server/service_as_policy/robot_ops.py
+--- a/lite_ws/src/lite_mcp_server/service_as_policy/robot_ops.py	1970-01-01 08:00:00.000000000 +0800
++++ b/lite_ws/src/lite_mcp_server/service_as_policy/robot_ops.py	2026-12-12 13:40:20.548571248 +0800
+@@ -0,0 +1,770 @@
++"""Robot-side operations exposed as MCP tools: gentle stop, resume and the circle/square test.
++
++These wrap the operator procedures that otherwise live in shell commands:
++
++* ``gentle_stop``: stop motion -> bridge standby (pure damping HOLD) -> wait until the
++  arms settle -> disable the motors -> confirm on CAN. The robot stack keeps running.
++* ``resume_motors``: undo gentle_stop (motors on, Move enabled, server armed).
++* ``circle_square_test``: run ``lite_move_controller``'s ``run_circle_square.py``
++  (left arm draws a circle, right arm a rounded square) as a managed child process.
++
++Everything talks to the robot through public ROS services / the official example via
++``subprocess`` (``ros2 service call`` / ``ros2 run``), so the MCP node does not need to
++own extra clients or executors. Functions return JSON-serialisable dicts and never raise.
++They block for seconds, so the MCP wrappers run them in a worker thread; one robot
++operation runs at a time, and gentle_stop pre-empts the others between steps.
++
++State model (Move = lite_move_controller):
++  gentle_stop      -> motors Reset, Move STANDBY (not authorised), server stopped
++  resume_motors    -> motors Run, Move enabled (DWELL until targets), server armed
++  circle check     -> Move disabled to authorised STANDBY, server disarmed if idle
++  circle start/end -> example enables Move, then disables it again on exit
++
++# 中文说明：
++# - 真机经验：直接 safe_stop 时电机还上劲，手臂边沉边被关栈，最后可能突然下坠；
++#   所以 gentle_stop 先 HOLD 纯阻尼、等落稳、再 set_enabled false。
++# - 曾遇到电机自己掉回 Reset（未使能），示例 enable 成功但手臂不动；
++#   circle_square_test 默认先对两臂 set_enabled true。
++# - 左圆右方示例需要 lite_move_controller 以 task_target_format:=tf2 启动；
++#   MCP 的 move_pose_linear 需要 legacy，两者互斥（交接包实测）。
++"""
++
++from __future__ import annotations
++
++import os
++import shutil
++import signal
++import subprocess
++import sys
++import tempfile
++import threading
++import time
++from typing import Any
++
++ARM_COMPONENTS = ("LiteLeftArm", "LiteRightArm")
++CAN_IFACES = ("can0", "can1")
++CIRCLE_SQUARE_CMD = ("ros2", "run", "lite_move_controller", "run_circle_square.py")
++MAX_DURATION_S = 120.0
++MAX_SPEED = 0.08          # README 正式跑用的速度；更快没在真机上验证过
++LOG_TAIL_LINES = 25
++
++_MODE_NAMES = {0: "Reset", 1: "Cali", 2: "Run"}
++
++_job_lock = threading.Lock()
++_job: dict[str, Any] = {}   # {"proc", "log_path", "argv", "started", "params"}
++
++
++def _ok(**payload: Any) -> dict[str, Any]:
++    out: dict[str, Any] = {"ok": True}
++    out.update(payload)
++    return out
++
++
++def _fail(reason: str, **payload: Any) -> dict[str, Any]:
++    out: dict[str, Any] = {"ok": False, "reason": reason}
++    out.update(payload)
++    return out
++
++
++# ---------------------------------------------------------------------------
++# small helpers (subprocess based, never raise)
++# ---------------------------------------------------------------------------
++def _run(argv: list[str], timeout: float) -> tuple[int, str]:
++    try:
++        cp = subprocess.run(
++            argv, capture_output=True, text=True, timeout=timeout, check=False
++        )
++        return cp.returncode, (cp.stdout or "") + (cp.stderr or "")
++    except subprocess.TimeoutExpired as exc:
++        out = exc.stdout or ""
++        if isinstance(out, bytes):
++            out = out.decode(errors="replace")
++        return 124, out + f"\n(timeout after {timeout:.0f} s)"
++    except (OSError, ValueError) as exc:
++        return 127, str(exc)
++
++
++def _service_call(name: str, srv_type: str, request: str, timeout: float = 25.0) -> dict[str, Any]:
++    code, out = _run(["ros2", "service", "call", name, srv_type, request], timeout)
++    success = "success=True" in out
++    message = ""
++    if "message=" in out:
++        message = out.split("message=", 1)[1].strip().rstrip(")").strip("'\"")[:300]
++    return {"service": name, "success": success, "message": message, "exit": code}
++
++
++def _trigger(name: str) -> dict[str, Any]:
++    return _service_call(name, "std_srvs/srv/Trigger", "{}")
++
++
++def _set_enabled(enabled: bool) -> list[dict[str, Any]]:
++    req = "{data: true}" if enabled else "{data: false}"
++    return [
++        _service_call(f"/{arm}/set_enabled", "std_srvs/srv/SetBool", req, timeout=15.0)
++        for arm in ARM_COMPONENTS
++    ]
++
++
++def _decode_can_modes(lines: list[str]) -> dict[str, str]:
++    """RobStride type-2 feedback: id bits 24-28 type, 22-23 mode, 16-21 fault, 8-15 motor."""
++    seen: dict[int, str] = {}
++    for line in lines:
++        parts = line.split()
++        if len(parts) < 3 or "#" not in parts[2]:
++            continue
++        try:
++            can_id = int(parts[2].split("#", 1)[0], 16)
++        except ValueError:
++            continue
++        if (can_id >> 24) & 0x1F != 2:
++            continue
++        motor = (can_id >> 8) & 0xFF
++        mode = _MODE_NAMES.get((can_id >> 22) & 0x3, "?")
++        fault = (can_id >> 16) & 0x3F
++        seen[motor] = mode if fault == 0 else f"{mode}/fault=0x{fault:02x}"
++    return {str(k): v for k, v in sorted(seen.items())}
++
++
++def motor_modes() -> dict[str, Any]:
++    """Passively sniff CAN feedback frames (read-only) and report each motor's mode."""
++    if shutil.which("candump") is None:
++        return {"available": False, "reason": "candump not installed (can-utils)"}
++    result: dict[str, Any] = {"available": True}
++    for iface in CAN_IFACES:
++        if not os.path.exists(f"/sys/class/net/{iface}"):
++            result[iface] = "missing"
++            continue
++        _, out = _run(["candump", "-n", "160", "-L", iface], timeout=3.0)
++        result[iface] = _decode_can_modes(out.splitlines()) or "no feedback frames"
++    return result
++
++
++_SETTLE_SNIPPET = r"""
++import collections, sys, time
++import rclpy
++from sensor_msgs.msg import JointState
++timeout, eps = float(sys.argv[1]), float(sys.argv[2])
++rclpy.init(); node = rclpy.create_node("mcp_gentle_stop_settle")
++hist = collections.deque()
++node.create_subscription(JointState, "/joint_states", lambda m: hist.append(
++    (time.monotonic(), {n: p for n, p in zip(m.name, m.position) if "gripper" not in n})), 50)
++t0 = time.monotonic()
++while True:
++    rclpy.spin_once(node, timeout_sec=0.05)
++    now = time.monotonic(); el = now - t0
++    while hist and now - hist[0][0] > 1.0:
++        hist.popleft()
++    if el > timeout:
++        print(f"TIMEOUT {el:.1f}"); sys.exit(3)
++    if el > 5 and not hist:
++        print("NO_JOINT_STATES"); sys.exit(4)
++    if len(hist) < 20 or now - hist[0][0] < 0.9:
++        continue
++    first, cur = hist[0][1], hist[-1][1]
++    delta = max(abs(cur[k] - first.get(k, cur[k])) for k in cur)
++    if el > 2.0 and delta < eps:
++        print(f"SETTLED {el:.1f} {delta:.4f}"); sys.exit(0)
++"""
++
++
++def _wait_settled(timeout_s: float, eps_rad: float) -> dict[str, Any]:
++    code, out = _run(
++        [sys.executable, "-c", _SETTLE_SNIPPET, f"{timeout_s}", f"{eps_rad}"],
++        timeout=timeout_s + 15.0,
++    )
++    last = out.strip().splitlines()[-1] if out.strip() else ""
++    return {"settled": code == 0, "detail": last[:200], "exit": code}
++
++
++def _job_running() -> bool:
++    proc = _job.get("proc")
++    return proc is not None and proc.poll() is None
++
++
++def _tail(path: str, n: int = LOG_TAIL_LINES) -> list[str]:
++    try:
++        with open(path, encoding="utf-8", errors="replace") as fh:
++            return [line.rstrip("\n") for line in fh.readlines()[-n:]]
++    except OSError:
++        return []
++
++
++def _interrupt_job(wait_s: float = 15.0) -> dict[str, Any]:
++    """SIGINT the example (it handles Ctrl+C by disabling Move), escalate if needed."""
++    proc = _job.get("proc")
++    if proc is None or proc.poll() is not None:
++        return {"was_running": False}
++    try:
++        os.killpg(proc.pid, signal.SIGINT)
++    except OSError:
++        pass
++    try:
++        proc.wait(timeout=wait_s)
++        escalated = False
++    except subprocess.TimeoutExpired:
++        escalated = True
++        try:
++            os.killpg(proc.pid, signal.SIGTERM)
++            proc.wait(timeout=5.0)
++        except (OSError, subprocess.TimeoutExpired):
++            pass
++    return {"was_running": True, "exit": proc.poll(), "escalated_to_sigterm": escalated}
++
++
++INTENT_FILE = os.path.expanduser("~/.cache/lite-robot/motors_disabled_intent")
++ENABLE_INTENT_FILE = os.path.expanduser("~/.cache/lite-robot/motors_enabled_intent")
++OOR_MARK = "实测关节越界"   # Move FAULT detail for an out-of-range joint reading
++
++# One robot operation at a time (resume / circle check / circle start). gentle_stop
++# never waits for this lock: it bumps _stop_seq instead, and the other operations
++# re-check that counter before every energising step and abort if it changed.
++# 中文：同一时间只跑一个运维操作；gentle_stop 不排队，其他操作在每个上劲步骤前检查它。
++_ops_lock = threading.Lock()
++_ops_owner: dict[str, Any] = {}
++_stop_lock = threading.Lock()
++_stop_seq = 0
++
++
++def _touch(path: str) -> None:
++    try:
++        os.makedirs(os.path.dirname(path), exist_ok=True)
++        with open(path, "a", encoding="utf-8"):
++            pass
++        os.utime(path, None)
++    except OSError:
++        pass
++
++
++def _mark_deliberate_stop() -> None:
++    """Touch the deliberate-stop marker so an auto-recovery watchdog does not re-enable."""
++    # 中文：reports/motor_watchdog.py 用它区分「主动停机」和「电机意外掉 Reset」
++    _touch(INTENT_FILE)
++
++
++def _mark_deliberate_enable() -> None:
++    """Touch the deliberate-enable marker: the watchdog may guard the motors again."""
++    # 中文：主动上劲（resume_motors / circle start）之后看门狗才重新守护
++    _touch(ENABLE_INTENT_FILE)
++
++
++def _acquire_ops(name: str) -> str | None:
++    """Take the robot-operation lock without waiting; returns a refusal reason or None."""
++    if not _ops_lock.acquire(blocking=False):
++        owner = _ops_owner.get("name", "another operation")
++        age = time.time() - _ops_owner.get("since", time.time())
++        return f"{owner} is still running ({age:.0f} s); wait for it, then retry {name}."
++    _ops_owner.update(name=name, since=time.time())
++    return None
++
++
++def _release_ops() -> None:
++    _ops_owner.clear()
++    _ops_lock.release()
++
++
++def motion_block_reason(action: str) -> str | None:
++    """Why arm / move_* / gripper tools must wait right now, else None.
++
++    The robot-ops tools run in worker threads, so other clients keep being served
++    while they work. Read-only tools may run meanwhile; anything that arms the server
++    or sends targets must not, because motors / Move / the bridge are mid-transition
++    (or the official example owns the target stream).
++    """
++    # 中文：运维操作改成后台线程后，别的客户端不再被卡住；但上劲/切授权的过程中不能 arm 或下发目标。
++    if _stop_lock.locked():
++        return f"{action} refused: gentle_stop is lowering the arms and disabling the motors."
++    if _ops_lock.locked():
++        owner = _ops_owner.get("name", "a robot operation")
++        return f"{action} refused: {owner} is changing motor / controller state; retry when it returns."
++    if _job_running():
++        return (f"{action} refused: circle_square_test is driving the arms; poll it or cancel it, "
++                "then call resume_motors(confirm=true).")
++    return None
++
++
++def _stopped_since(seq: int) -> bool:
++    return _stop_seq != seq
++
++
++def _session_busy(runtime: Any) -> str | None:
++    """Reason why this server's own stream must not be cut now, else None."""
++    try:
++        st = runtime.session.status()
++    except Exception:  # noqa: BLE001 - be conservative only on clear evidence
++        return None
++    if st.get("planning"):
++        return "a MoveIt plan request is in flight"
++    plan = st.get("plan")
++    if plan and (plan.get("remaining_s") or 0.0) > 0.0 and st.get("armed"):
++        return f"a trajectory is still running ({plan.get('remaining_s', 0):.1f} s left)"
++    return None
++
++
++# ---------------------------------------------------------------------------
++# tool implementations
++# ---------------------------------------------------------------------------
++def gentle_stop(
++    runtime: Any,
++    confirm: bool = False,
++    settle_timeout_s: float = 45.0,
++    settle_eps_rad: float = 0.01,
++    force: bool = False,
++) -> dict[str, Any]:
++    """Bring the real arms to rest and disable the motors; requires confirm=true.
++
++    Purpose:
++        The safe way to finish a hardware session. Steps: cancel a running
++        circle_square_test, stop this server's stream (like stop()), disable
++        lite_move_controller, put the bridge into standby (pure-damping HOLD, the
++        arms sink slowly), wait until the arm joints move less than settle_eps_rad
++        within one second, call set_enabled false on both arms, read the motor
++        modes back from CAN, and clear the spurious out-of-range Move FAULT that
++        the motor-disable feedback frame can raise.
++    Returns:
++        {"ok": true, "steps": [...], "settle": {...}, "motors": {...}, "move": {...}} or
++        {"ok": false, "reason": ..., "steps": [...]}.
++    Limitations:
++        - Blocks until the arms settle (typically 10-20 s, at most settle_timeout_s).
++        - If the arms do not settle in time the motors are left enabled in damping
++          HOLD and ok=false is returned, unless force=true (the arms may then drop).
++        - It does not shut the ROS stack down; run tools/safe_stop.sh afterwards if
++          you are done. Motion needs resume_motors(confirm=true) afterwards.
++        - It also interrupts every other client: one server, one robot.
++        - Not an emergency stop: cutting power is the only immediate stop.
++    Use this when:
++        - A hardware session ends, before safe_stop or powering off, or when the
++          operator wants the arms lowered and limp.
++    """
++    global _stop_seq
++    if not confirm:
++        return _fail(
++            "gentle_stop moves the real arms (they sink under damping) and disables the "
++            "motors; ask the operator, then call again with confirm=true."
++        )
++    if not _stop_lock.acquire(blocking=False):
++        return _fail("gentle_stop is already running; poll get_status instead of calling it twice.")
++    try:
++        _stop_seq += 1                  # running resume / circle start abort at their next step
++        settle_timeout_s = max(5.0, min(float(settle_timeout_s), 120.0))
++        settle_eps_rad = max(0.001, min(float(settle_eps_rad), 0.1))
++        steps: list[dict[str, Any]] = []
++        _mark_deliberate_stop()
++
++        with _job_lock:
++            if _job_running():
++                steps.append({"step": "cancel_circle_square_test", **_interrupt_job()})
++
++        try:
++            runtime.session.stop()
++            steps.append({"step": "mcp_stream_stop", "success": True})
++        except Exception as exc:  # noqa: BLE001 - tools never raise
++            steps.append({"step": "mcp_stream_stop", "success": False, "message": str(exc)})
++
++        steps.append({"step": "move_disable", **_trigger("/lite_move_controller/disable")})
++        steps.append({"step": "bridge_standby", **_trigger("/lite_bridge/standby")})
++
++        settle = _wait_settled(settle_timeout_s, settle_eps_rad)
++        steps.append({"step": "wait_settled", **settle})
++        if not settle["settled"] and not force:
++            return _fail(
++                "Arms did not settle in time; motors are still enabled in damping HOLD. "
++                "Support the arms and retry with force=true, or cut power.",
++                steps=steps,
++                settle=settle,
++            )
++
++        for res in _set_enabled(False):
++            steps.append({"step": "disable_motors", **res})
++        time.sleep(2.0)
++        motors = motor_modes()
++        # 真机实测：左臂失能那一帧反馈会被解成 left_elbow_pitch≈11.25 rad，Move 随即进越界 FAULT；
++        # 这里顺手清掉，免得把 FAULT 留给下一个 resume。
++        status = _move_status()
++        if status.get("state_name") == "FAULT" and OOR_MARK in status.get("state_detail", ""):
++            steps.append({"step": "clear_disable_glitch_fault", "detail": status.get("state_detail", ""),
++                          **_trigger("/lite_move_controller/clear_fault")})
++            time.sleep(1.0)
++            status = _move_status()
++        still_run = any(
++            isinstance(v, dict) and any(m.startswith("Run") for m in v.values())
++            for v in motors.values()
++        )
++        all_disabled = all(s.get("success") for s in steps if s["step"] == "disable_motors")
++        payload = dict(steps=steps, settle=settle, motors=motors, move=status)
++        if not all_disabled or still_run:
++            return _fail("Some motors may still be enabled; check 'motors' and 'steps'.", **payload)
++        return _ok(
++            note="Arms at rest, motors disabled; stack still running. Resume with "
++                 "resume_motors(confirm=true), or run tools/safe_stop.sh -y to shut down.",
++            **payload,
++        )
++    finally:
++        _stop_lock.release()
++
++
++def _move_status() -> dict[str, str]:
++    """One sample of /lite_move_controller/status (only the scalar fields we need)."""
++    code, out = _run(["ros2", "topic", "echo", "--once", "/lite_move_controller/status"], timeout=10.0)
++    fields: dict[str, str] = {}
++    for line in out.splitlines():
++        for key in ("state_name", "state_detail", "bridge_authorized", "bridge_mode_name",
++                    "bridge_arbitration_state"):
++            if line.startswith(key + ":"):
++                fields[key] = line.split(":", 1)[1].strip().strip("'\"")
++    if not fields:
++        fields["error"] = f"no status sample (exit {code})"
++    return fields
++
++
++def resume_motors(runtime: Any, confirm: bool = False, arm_session: bool = True) -> dict[str, Any]:
++    """Undo gentle_stop in one call: re-enable motors and Move, then arm; needs confirm=true.
++
++    Purpose:
++        Steps: clear a bridge arbitration FAULT (left by a power cut or CAN dropout),
++        set_enabled true on both arms (motors go stiff immediately), clear a
++        Move FAULT if present, call /lite_move_controller/enable (this re-locks the
++        bridge source and switches it back to TRACKING; a FAULT right after enable is
++        cleared and retried up to 3 times), verify on CAN that all 16 motors are Run
++        and that Move is authorised, and finally arm this server when arm_session=true
++        (a stale trajectory left from before a disarm is dropped first).
++    Returns:
++        {"ok": true, "steps": [...], "motors": {...}, "move": {...}, "armed": bool} or
++        {"ok": false, "reason": ..., "steps": [...]}.
++    Limitations:
++        - The motors are energised at the current (usually hanging) pose; long holds
++          heat them, so keep test windows short.
++        - It does not move the arms by itself; it fails if a circle_square_test run is
++          active, if another robot operation is running, or if Move keeps faulting.
++        - Stops this server's stream first; while it runs, arm / move_* / gripper
++          calls from any client are refused. Aborts if gentle_stop is called meanwhile.
++          Refused while a policy drives the joint channel.
++        - Move ends enabled (DWELL until targets arrive); circle_square_test brings it
++          back to STANDBY by itself.
++    Use this when:
++        - Resuming motion after gentle_stop (or after the motors dropped to Reset),
++          right before move_joints_linear / move_pose_* calls.
++    """
++    if not confirm:
++        return _fail(
++            "resume_motors energises all 16 motors and re-enables the controller; ask the "
++            "operator (workspace clear, hand on the power switch), then call with confirm=true."
++        )
++    if getattr(runtime, "active_policy", None):
++        return _fail(f"Refused while policy {runtime.active_policy!r} drives the joint channel.")
++    busy = _acquire_ops("resume_motors")
++    if busy:
++        return _fail(busy)
++    try:
++        return _resume_locked(runtime, arm_session)
++    finally:
++        _release_ops()
++
++
++def _resume_locked(runtime: Any, arm_session: bool) -> dict[str, Any]:
++    seq = _stop_seq
++    aborted = "gentle_stop was called while resume_motors was running; nothing more was enabled."
++    with _job_lock:
++        if _job_running():
++            return _fail("A circle_square_test run is active; cancel it or wait for it to finish.")
++
++    steps: list[dict[str, Any]] = []
++    # 先停掉本节点的流（丢掉旧轨迹/保持点）：上劲和切授权期间不能有目标在跑，结束后再 arm
++    was_armed = bool(getattr(runtime.session, "armed", False))
++    try:
++        runtime.session.stop()
++        steps.append({"step": "mcp_stream_stop", "success": True, "was_armed": was_armed})
++    except Exception as exc:  # noqa: BLE001 - tools never raise
++        return _fail(f"Could not stop this server's stream first: {exc}")
++    # 断电/CAN 掉线后桥的仲裁会卡在 FAULT（RX_TIMEOUT / TX_QUEUE_OVERRUN），不清它 Move 拿不到授权
++    status = _move_status()
++    if status.get("bridge_arbitration_state") == "FAULT":
++        steps.append({"step": "bridge_clear_fault", **_trigger("/lite_bridge/clear_fault")})
++        time.sleep(1.0)
++    if _stopped_since(seq):
++        return _fail(aborted, steps=steps)
++    _mark_deliberate_enable()
++    for res in _set_enabled(True):
++        steps.append({"step": "enable_motors", **res})
++    if not all(s.get("success") for s in steps if s["step"] == "enable_motors"):
++        return _fail("set_enabled true failed on at least one arm.", steps=steps)
++    time.sleep(1.0)
++
++    status = _move_status()
++    if status.get("state_name") == "FAULT":
++        steps.append({"step": "clear_fault", "detail": status.get("state_detail", ""),
++                      **_trigger("/lite_move_controller/clear_fault")})
++        time.sleep(1.0)
++
++    for attempt in range(1, 4):
++        if _stopped_since(seq):
++            return _fail(aborted, steps=steps)
++        steps.append({"step": "move_enable", "attempt": attempt, **_trigger("/lite_move_controller/enable")})
++        time.sleep(2.0)
++        status = _move_status()
++        if status.get("state_name") != "FAULT":
++            break
++        steps.append({"step": "clear_fault", "attempt": attempt, "detail": status.get("state_detail", ""),
++                      **_trigger("/lite_move_controller/clear_fault")})
++        time.sleep(1.5)
++
++    motors = motor_modes()
++    not_run = {
++        iface: {m: v for m, v in modes.items() if not str(v).startswith("Run")}
++        for iface, modes in motors.items() if isinstance(modes, dict)
++    }
++    not_run = {k: v for k, v in not_run.items() if v}
++    move_ok = (status.get("state_name") not in (None, "FAULT", "ERROR")
++               and status.get("bridge_authorized") == "true")
++    payload: dict[str, Any] = dict(steps=steps, motors=motors, move=status)
++    if not_run:
++        return _fail("Some motors are not in Run mode after enabling.", not_run=not_run, **payload)
++    if not move_ok:
++        return _fail("lite_move_controller is not enabled/authorised; see 'move'.", **payload)
++    if _stopped_since(seq):
++        return _fail(aborted, **payload)
++
++    armed = False
++    if arm_session:
++        try:
++            # The stream was stopped at the start (stop() also drops a stale trajectory
++            # that disarm() keeps), so arming starts from a clean state.
++            runtime.session.arm(confirm=True)
++            armed = bool(getattr(runtime.session, "armed", True))
++            steps.append({"step": "mcp_arm", "success": armed})
++        except Exception as exc:  # noqa: BLE001 - tools never raise
++            steps.append({"step": "mcp_arm", "success": False, "message": str(exc)})
++            return _fail(f"Motors and Move are up, but arm() was refused: {exc}", **payload)
++    return _ok(armed=armed, note="Motion resumed: motors Run, Move authorised"
++               + (", server armed." if armed else "; call arm(confirm=true)."), **payload)
++
++
++MOVE_ENABLED_STATES = {"ARMING", "SWITCHING", "RUNNING", "SUSPENDED", "DWELL"}
++
++
++def _prepare_move_for_example(full: bool) -> tuple[bool, list[dict[str, Any]], dict[str, str]]:
++    """Bring Move to the state run_circle_square.py insists on: authorised MIT STANDBY.
++
++    The example enables Move itself, so an already-enabled Move (RUNNING/DWELL, e.g.
++    right after resume_motors) is refused by it. ``full=False`` (check) only disables an
++    enabled Move; ``full=True`` (start, operator confirmed) also clears bridge / Move
++    faults and re-acquires authorisation (enable, then disable).
++    """
++    # 中文：示例要求「已授权的 MIT STANDBY」；resume_motors 之后 Move 是 DWELL，示例会直接退出。
++    steps: list[dict[str, Any]] = []
++    status = _move_status()
++    if full and status.get("bridge_arbitration_state") == "FAULT":
++        steps.append({"step": "bridge_clear_fault", **_trigger("/lite_bridge/clear_fault")})
++        time.sleep(1.0)
++        status = _move_status()
++    if full and status.get("state_name") == "FAULT":
++        steps.append({"step": "clear_fault", "detail": status.get("state_detail", ""),
++                      **_trigger("/lite_move_controller/clear_fault")})
++        time.sleep(1.0)
++        status = _move_status()
++    if full and status.get("bridge_authorized") != "true" and status.get("state_name") == "STANDBY":
++        # 清故障后需要重新 enable 才拿得到授权，再 disable 回到示例要的 STANDBY
++        steps.append({"step": "move_enable", **_trigger("/lite_move_controller/enable")})
++        time.sleep(2.0)
++        status = _move_status()
++    if status.get("state_name") in MOVE_ENABLED_STATES:
++        steps.append({"step": "move_disable", **_trigger("/lite_move_controller/disable")})
++        time.sleep(1.5)
++        status = _move_status()
++    ready = status.get("state_name") == "STANDBY" and status.get("bridge_authorized") == "true"
++    return ready, steps, status
++
++
++def _hand_over_from_session(runtime: Any) -> tuple[str | None, list[dict[str, Any]]]:
++    """Make the example the only writer: stop this server's idle stream if it is armed."""
++    if not getattr(runtime.session, "armed", False):
++        return None, []
++    busy = _session_busy(runtime)
++    if busy:
++        return (f"This MCP session is armed and {busy}; wait for it or call hold()/stop() "
++                "before running the example."), []
++    # 空闲的 arm 会话仍按 30 Hz 重发保持点；示例要独占写入，所以先 stop（Move 自己会保持）
++    try:
++        runtime.session.stop()
++        return None, [{"step": "mcp_stream_stop", "success": True,
++                       "note": "server disarmed; call resume_motors or arm afterwards"}]
++    except Exception as exc:  # noqa: BLE001 - tools never raise
++        return f"Could not stop this server's stream: {exc}", []
++
++
++def circle_square_test(
++    runtime: Any,
++    action: str = "status",
++    confirm: bool = False,
++    duration_s: float = 20.0,
++    speed: float = 0.01,
++    enable_gripper: bool = True,
++    enable_motors: bool = True,
++) -> dict[str, Any]:
++    """Run the official left-circle / right-square smoke test on the real arms.
++
++    Purpose:
++        Manage lite_move_controller's run_circle_square.py as a child process.
++        action="check" runs it with --check-only (waits for the result);
++        action="start" (confirm=true required) optionally re-enables both arms'
++        motors, then starts the motion in the background; action="status" returns
++        running/exit code and the log tail; action="cancel" sends Ctrl+C so the
++        example disables Move and stops. check and start first bring Move to the
++        authorised STANDBY the example insists on (disable an enabled Move; start
++        also clears faults and re-acquires authorisation) and stop this server's
++        idle stream if it is armed, so the example is the only writer.
++    Returns:
++        {"ok": true, "running": bool, "exit": int|None, "log_tail": [...], ...} or
++        {"ok": false, "reason": ...}.
++    Limitations:
++        - Needs bringup plus lite_move_controller started with task_target_format:=tf2;
++          with legacy the example refuses (and move_pose_linear needs legacy).
++        - Refused while a policy is active, while this server still runs a trajectory
++          or plan, or while another robot operation is running.
++        - check does not move the arms, but it disables Move (it holds the pose) and
++          may disarm this server. After the example Move is disabled again: call
++          resume_motors(confirm=true) before move_* tools.
++        - Motion = ~30 s low-speed pre-pose plus duration_s of drawing; speed is
++          capped at 0.08 and duration_s at 120. Only one run at a time.
++        - Accuracy is not measured: the CSV leaves end-effector feedback columns empty.
++    Use this when:
++        - Validating a freshly started hardware stack, or as a known-good motion demo.
++          Run action="check" first, then a short slow start, and poll action="status".
++    """
++    action = (action or "status").strip().lower()
++    if action == "status":
++        with _job_lock:
++            return _status_payload()
++    if action == "cancel":
++        with _job_lock:
++            info = _interrupt_job()
++            status = _status_payload()
++        status["cancel"] = info
++        return status
++    if action not in ("check", "start"):
++        return _fail(f"Unknown action {action!r}; use check, start, status or cancel.")
++    if action == "start" and not confirm:
++        return _fail(
++            "Starting moves both real arms (pre-pose, then drawing). Confirm the "
++            "workspace is clear and someone is at the power switch, then call again "
++            "with confirm=true."
++        )
++    busy = _acquire_ops(f"circle_square_test({action})")
++    if busy:
++        return _fail(busy)
++    try:
++        return _circle_locked(runtime, action, duration_s, speed, enable_gripper, enable_motors)
++    finally:
++        _release_ops()
++
++
++def _circle_locked(
++    runtime: Any, action: str, duration_s: float, speed: float,
++    enable_gripper: bool, enable_motors: bool,
++) -> dict[str, Any]:
++    seq = _stop_seq
++    with _job_lock:
++        if _job_running():
++            return _fail("A circle_square_test run is already in progress; poll status or cancel it.")
++    if getattr(runtime, "active_policy", None):
++        return _fail(
++            f"Refused while policy {runtime.active_policy!r} drives the joint channel; "
++            "call set_active_policy('') first."
++        )
++    if action == "start":
++        try:
++            duration = float(duration_s)
++            spd = float(speed)
++        except (TypeError, ValueError):
++            return _fail("duration_s and speed must be numbers.")
++        if not 1.0 <= duration <= MAX_DURATION_S:
++            return _fail(f"duration_s must be within [1, {MAX_DURATION_S:.0f}] (0 = endless is not allowed here).")
++        if not 0.001 <= spd <= MAX_SPEED:
++            return _fail(f"speed must be within [0.001, {MAX_SPEED}].")
++
++    refusal, handover = _hand_over_from_session(runtime)
++    if refusal:
++        return _fail(refusal)
++    gripper_flag = "--enable-gripper" if enable_gripper else "--no-gripper"
++
++    if action == "check":
++        ready, prep, status = _prepare_move_for_example(full=False)
++        prep = handover + prep
++        if not ready:
++            return _fail(
++                "Move is not in authorised STANDBY (see 'move'); call resume_motors(confirm=true) "
++                "first, or start with confirm=true which clears faults itself.",
++                check_only=True, prepare=prep, move=status,
++            )
++        code, out = _run([*CIRCLE_SQUARE_CMD, gripper_flag, "--check-only"], timeout=90.0)
++        lines = out.strip().splitlines()[-LOG_TAIL_LINES:]
++        if code == 0:
++            return _ok(check_only=True, exit=code, prepare=prep, log_tail=lines)
++        return _fail(f"check-only exited with {code}", check_only=True, exit=code,
++                     prepare=prep, log_tail=lines)
++
++    # action == "start"
++    aborted = "gentle_stop was called meanwhile; the example was not started."
++    enable_results: list[dict[str, Any]] = []
++    if enable_motors:
++        if _stopped_since(seq):
++            return _fail(aborted)
++        _mark_deliberate_enable()
++        enable_results = _set_enabled(True)
++        if not all(r["success"] for r in enable_results):
++            return _fail("set_enabled true failed on at least one arm.", enable=enable_results)
++        time.sleep(1.0)
++    ready, prep, status = _prepare_move_for_example(full=True)
++    prep = handover + prep
++    if not ready:
++        return _fail("Could not bring Move to authorised STANDBY for the example.",
++                     enable=enable_results, prepare=prep, move=status)
++    if _stopped_since(seq):
++        return _fail(aborted, enable=enable_results, prepare=prep)
++
++    fd, log_path = tempfile.mkstemp(prefix="circle_square_", suffix=".log")
++    stats_path = log_path[: -len(".log")] + ".csv"
++    argv = [
++        *CIRCLE_SQUARE_CMD, gripper_flag,
++        "--duration", f"{duration:g}", "--speed", f"{spd:g}",
++        "--stats-file", stats_path,
++    ]
++    with _job_lock:
++        try:
++            proc = subprocess.Popen(  # noqa: S603 - fixed argv, validated numbers
++                argv, stdout=fd, stderr=subprocess.STDOUT, start_new_session=True,
++                env={**os.environ, "PYTHONUNBUFFERED": "1"},
++            )
++        except OSError as exc:
++            os.close(fd)
++            return _fail(f"Could not start the example: {exc}")
++        os.close(fd)
++        _job.clear()
++        _job.update(
++            proc=proc, log_path=log_path, stats_path=stats_path, argv=argv,
++            started=time.time(), params={"duration_s": duration, "speed": spd,
++                                         "enable_gripper": enable_gripper},
++        )
++    return _ok(
++        started=True, pid=proc.pid, enable=enable_results, prepare=prep, log_path=log_path,
++        stats_path=stats_path, expected_runtime_s=round(30.0 + duration + 5.0, 1),
++        note="Poll circle_square_test(action='status'); cancel with action='cancel'. "
++             "Afterwards call resume_motors(confirm=true) before move_* tools.",
++    )
++
++
++def _status_payload() -> dict[str, Any]:
++    proc = _job.get("proc")
++    if proc is None:
++        return _ok(running=False, job=None, note="No circle_square_test run started by this server.")
++    code = proc.poll()
++    job = {
++        "running": code is None,
++        "exit": code,
++        "pid": proc.pid,
++        "elapsed_s": round(time.time() - _job["started"], 1),
++        "params": _job["params"],
++        "log_path": _job["log_path"],
++        "stats_path": _job["stats_path"],
++        "log_tail": _tail(_job["log_path"]),
++    }
++    return _ok(running=job["running"], exit=code, log_tail=job["log_tail"], job=job)
+diff -ruN a/lite_ws/src/lite_mcp_server/service_as_policy/tools.py b/lite_ws/src/lite_mcp_server/service_as_policy/tools.py
+--- a/lite_ws/src/lite_mcp_server/service_as_policy/tools.py	2026-12-10 16:33:29.000000000 +0800
++++ b/lite_ws/src/lite_mcp_server/service_as_policy/tools.py	2026-12-12 12:31:38.645584359 +0800
+@@ -184,6 +184,9 @@
+             "set_gripper",
+             "open_gripper",
+             "close_gripper",
++            "gentle_stop",
++            "resume_motors",
++            "circle_square_test",
+         ],
+     )
+ 
+diff -ruN a/lite_ws/src/lite_mcp_server/tests/test_robot_ops.py b/lite_ws/src/lite_mcp_server/tests/test_robot_ops.py
+--- a/lite_ws/src/lite_mcp_server/tests/test_robot_ops.py	1970-01-01 08:00:00.000000000 +0800
++++ b/lite_ws/src/lite_mcp_server/tests/test_robot_ops.py	2026-12-12 13:40:38.324243522 +0800
+@@ -0,0 +1,418 @@
++"""robot_ops: gentle_stop / circle_square_test (no ROS, no hardware: helpers are patched)."""
++
++from __future__ import annotations
++
++import types
++
++import pytest
++
++from service_as_policy import robot_ops
++
++
++class _Session:
++    def __init__(self, armed: bool = False, plan_left_s: float = 0.0) -> None:
++        self.armed = armed
++        self.stopped = 0
++        self.plan_left_s = plan_left_s
++
++    def status(self):
++        plan = {"remaining_s": self.plan_left_s} if self.plan_left_s else None
++        return {"armed": self.armed, "plan": plan, "planning": None}
++
++    def stop(self):
++        self.stopped += 1
++        self.armed = False
++        return {"armed": False}
++
++
++def _runtime(armed: bool = False, policy: str | None = None):
++    return types.SimpleNamespace(session=_Session(armed), active_policy=policy)
++
++
++@pytest.fixture(autouse=True)
++def _clean_job(monkeypatch, tmp_path):
++    monkeypatch.setattr(robot_ops, "INTENT_FILE", str(tmp_path / "intent"))
++    monkeypatch.setattr(robot_ops, "ENABLE_INTENT_FILE", str(tmp_path / "enable_intent"))
++    robot_ops._job.clear()
++    yield
++    robot_ops._job.clear()
++
++
++def test_gentle_stop_marks_deliberate_stop_first(monkeypatch) -> None:
++    order: list[str] = []
++    monkeypatch.setattr(robot_ops, "_mark_deliberate_stop", lambda: order.append("mark"))
++    monkeypatch.setattr(robot_ops, "_trigger", lambda name: order.append(name) or {"success": True})
++    monkeypatch.setattr(robot_ops, "_wait_settled", lambda t, e: {"settled": False, "detail": "", "exit": 3})
++    robot_ops.gentle_stop(_runtime(), confirm=True)
++    assert order[0] == "mark"           # 先留标记，看门狗才不会把电机自动使能回来
++
++
++# ---------------------------------------------------------------------------
++# CAN decoding（RobStride 反馈帧：type 2，bit22-23 模式，bit16-21 故障，bit8-15 电机号）
++# ---------------------------------------------------------------------------
++def _frame(motor: int, mode: int, fault: int = 0) -> str:
++    can_id = (2 << 24) | (mode << 22) | (fault << 16) | (motor << 8) | 0xFD
++    return f"(0.0) can0 {can_id:08X}#0011223344556677"
++
++
++def test_decode_can_modes_reports_mode_and_fault() -> None:
++    lines = [_frame(11, 0), _frame(12, 2), _frame(13, 2, 0x02), "garbage", "(0.0) can0 123#00"]
++    assert robot_ops._decode_can_modes(lines) == {
++        "11": "Reset",
++        "12": "Run",
++        "13": "Run/fault=0x02",
++    }
++
++
++# ---------------------------------------------------------------------------
++# gentle_stop
++# ---------------------------------------------------------------------------
++def test_gentle_stop_requires_confirm() -> None:
++    out = robot_ops.gentle_stop(_runtime())
++    assert out["ok"] is False and "confirm=true" in out["reason"]
++
++
++def _patch_gentle(monkeypatch, settled: bool, modes: str = "Reset"):
++    calls: list[str] = []
++    monkeypatch.setattr(robot_ops, "_trigger", lambda name: calls.append(name) or {"service": name, "success": True})
++    monkeypatch.setattr(robot_ops, "_wait_settled", lambda t, e: {"settled": settled, "detail": "", "exit": 0 if settled else 3})
++    monkeypatch.setattr(
++        robot_ops, "_set_enabled",
++        lambda enabled: calls.append(f"set_enabled:{enabled}") or [{"service": "x", "success": True}] * 2,
++    )
++    monkeypatch.setattr(robot_ops, "motor_modes", lambda: {"available": True, "can0": {"11": modes}})
++    monkeypatch.setattr(robot_ops, "_move_status", lambda: {"state_name": "STANDBY", "bridge_authorized": "false"})
++    monkeypatch.setattr(robot_ops.time, "sleep", lambda s: None)
++    return calls
++
++
++def test_gentle_stop_order_and_success(monkeypatch) -> None:
++    calls = _patch_gentle(monkeypatch, settled=True)
++    rt = _runtime(armed=True)
++    out = robot_ops.gentle_stop(rt, confirm=True)
++    assert out["ok"] is True
++    assert rt.session.stopped == 1
++    assert calls == ["/lite_move_controller/disable", "/lite_bridge/standby", "set_enabled:False"]
++
++
++def test_gentle_stop_does_not_disable_when_not_settled(monkeypatch) -> None:
++    calls = _patch_gentle(monkeypatch, settled=False)
++    out = robot_ops.gentle_stop(_runtime(), confirm=True)
++    assert out["ok"] is False
++    assert "set_enabled:False" not in calls      # 没落稳就不失能（否则手臂下坠）
++
++
++def test_gentle_stop_force_disables_anyway(monkeypatch) -> None:
++    calls = _patch_gentle(monkeypatch, settled=False)
++    out = robot_ops.gentle_stop(_runtime(), confirm=True, force=True)
++    assert out["ok"] is True
++    assert "set_enabled:False" in calls
++
++
++def test_gentle_stop_flags_motors_still_running(monkeypatch) -> None:
++    _patch_gentle(monkeypatch, settled=True, modes="Run")
++    out = robot_ops.gentle_stop(_runtime(), confirm=True)
++    assert out["ok"] is False and "still be enabled" in out["reason"]
++
++
++# ---------------------------------------------------------------------------
++# circle_square_test
++# ---------------------------------------------------------------------------
++def test_status_without_run() -> None:
++    out = robot_ops.circle_square_test(_runtime(), action="status")
++    assert out["ok"] is True and out["running"] is False
++
++
++def test_cancel_without_run_is_harmless() -> None:
++    out = robot_ops.circle_square_test(_runtime(), action="cancel")
++    assert out["ok"] is True and out["cancel"] == {"was_running": False}
++
++
++def test_unknown_action() -> None:
++    out = robot_ops.circle_square_test(_runtime(), action="dance")
++    assert out["ok"] is False
++
++
++def test_refused_while_trajectory_running_or_policy_active() -> None:
++    rt = types.SimpleNamespace(session=_Session(armed=True, plan_left_s=2.5), active_policy=None)
++    out = robot_ops.circle_square_test(rt, action="check")
++    assert out["ok"] is False and "trajectory" in out["reason"] and rt.session.stopped == 0
++    assert robot_ops.circle_square_test(_runtime(policy="pi0"), action="check")["ok"] is False
++
++
++def test_idle_armed_session_is_stopped_before_check(monkeypatch) -> None:
++    # resume_motors 默认会 arm；之后直接跑示例不该再报"先 disarm"，而是自动交出写入权
++    monkeypatch.setattr(robot_ops, "_move_status", lambda: dict(STANDBY_AUTH))
++    monkeypatch.setattr(robot_ops, "_run", lambda argv, timeout: (0, "ok"))
++    rt = _runtime(armed=True)
++    out = robot_ops.circle_square_test(rt, action="check")
++    assert out["ok"] is True and rt.session.stopped == 1
++    assert out["prepare"][0]["step"] == "mcp_stream_stop"
++
++
++STANDBY_AUTH = {"state_name": "STANDBY", "bridge_authorized": "true", "bridge_arbitration_state": "ACTIVE"}
++DWELL_AUTH = {"state_name": "DWELL", "bridge_authorized": "true", "bridge_arbitration_state": "ACTIVE"}
++
++
++def test_check_runs_check_only(monkeypatch) -> None:
++    seen = {}
++
++    def fake_run(argv, timeout):
++        seen["argv"] = argv
++        return 0, "预检通过\n"
++
++    monkeypatch.setattr(robot_ops, "_run", fake_run)
++    monkeypatch.setattr(robot_ops, "_move_status", lambda: dict(STANDBY_AUTH))
++    out = robot_ops.circle_square_test(_runtime(), action="check")
++    assert out["ok"] is True and out["check_only"] is True
++    assert "--check-only" in seen["argv"] and "--enable-gripper" in seen["argv"]
++
++
++def test_start_requires_confirm_and_validates(monkeypatch) -> None:
++    monkeypatch.setattr(robot_ops, "_set_enabled", lambda enabled: pytest.fail("must not touch motors"))
++    rt = _runtime()
++    assert robot_ops.circle_square_test(rt, action="start")["ok"] is False
++    assert robot_ops.circle_square_test(rt, action="start", confirm=True, speed=0.5)["ok"] is False
++    assert robot_ops.circle_square_test(rt, action="start", confirm=True, duration_s=0)["ok"] is False
++    assert robot_ops.circle_square_test(rt, action="start", confirm=True, duration_s=500)["ok"] is False
++
++
++def test_start_enables_motors_then_launches(monkeypatch, tmp_path) -> None:
++    order: list[str] = []
++    monkeypatch.setattr(
++        robot_ops, "_set_enabled",
++        lambda enabled: order.append(f"enable:{enabled}") or [{"success": True}, {"success": True}],
++    )
++    monkeypatch.setattr(robot_ops.time, "sleep", lambda s: None)
++    monkeypatch.setattr(robot_ops.tempfile, "mkstemp",
++                        lambda prefix, suffix: (open(tmp_path / "run.log", "w").fileno(), str(tmp_path / "run.log")))
++
++    class FakeProc:
++        pid = 4242
++
++        def poll(self):
++            return None
++
++    def fake_popen(argv, **kwargs):
++        order.append("popen")
++        assert argv[:4] == list(robot_ops.CIRCLE_SQUARE_CMD)
++        assert "--duration" in argv and "20" in argv and "--speed" in argv and "0.01" in argv
++        assert kwargs.get("start_new_session") is True
++        return FakeProc()
++
++    monkeypatch.setattr(robot_ops.subprocess, "Popen", fake_popen)
++    monkeypatch.setattr(robot_ops, "_move_status", lambda: dict(STANDBY_AUTH))
++    monkeypatch.setattr(robot_ops.os, "close", lambda fd: None)
++    out = robot_ops.circle_square_test(_runtime(), action="start", confirm=True)
++    assert out["ok"] is True and out["pid"] == 4242
++    assert order == ["enable:True", "popen"]
++    # 已有任务在跑时拒绝第二个
++    again = robot_ops.circle_square_test(_runtime(), action="start", confirm=True)
++    assert again["ok"] is False and "already" in again["reason"]
++    status = robot_ops.circle_square_test(_runtime(), action="status")
++    assert status["running"] is True
++
++
++# ---------------------------------------------------------------------------
++# resume_motors（gentle_stop 的反操作）
++# ---------------------------------------------------------------------------
++class _ArmSession(_Session):
++    def arm(self, confirm=False):
++        assert confirm is True
++        self.armed = True
++        return {"armed": True}
++
++
++def _patch_resume(monkeypatch, statuses, modes="Run"):
++    calls: list[str] = []
++    seq = iter(statuses)
++    monkeypatch.setattr(robot_ops, "_set_enabled",
++                        lambda enabled: calls.append(f"set_enabled:{enabled}") or [{"success": True}] * 2)
++    monkeypatch.setattr(robot_ops, "_trigger", lambda name: calls.append(name) or {"service": name, "success": True})
++    monkeypatch.setattr(robot_ops, "_move_status", lambda: next(seq))
++    monkeypatch.setattr(robot_ops, "motor_modes", lambda: {"available": True, "can0": {"11": modes}})
++    monkeypatch.setattr(robot_ops.time, "sleep", lambda s: None)
++    return calls
++
++
++OK_STATUS = {"state_name": "STANDBY", "bridge_authorized": "true", "bridge_mode_name": "TRACKING"}
++FAULT_STATUS = {"state_name": "FAULT", "state_detail": "x", "bridge_authorized": "true"}
++
++
++def test_resume_requires_confirm() -> None:
++    assert robot_ops.resume_motors(_runtime())["ok"] is False
++
++
++def test_resume_order_and_arms(monkeypatch) -> None:
++    calls = _patch_resume(monkeypatch, [OK_STATUS, OK_STATUS, OK_STATUS])
++    rt = types.SimpleNamespace(session=_ArmSession(), active_policy=None)
++    out = robot_ops.resume_motors(rt, confirm=True)
++    assert out["ok"] is True and out["armed"] is True and rt.session.armed is True
++    assert calls == ["set_enabled:True", "/lite_move_controller/enable"]
++
++
++def test_resume_clears_fault_before_and_after_enable(monkeypatch) -> None:
++    calls = _patch_resume(monkeypatch, [OK_STATUS, FAULT_STATUS, FAULT_STATUS, OK_STATUS])
++    rt = types.SimpleNamespace(session=_ArmSession(), active_policy=None)
++    out = robot_ops.resume_motors(rt, confirm=True, arm_session=False)
++    assert out["ok"] is True and out["armed"] is False
++    assert calls == [
++        "set_enabled:True",
++        "/lite_move_controller/clear_fault",
++        "/lite_move_controller/enable",
++        "/lite_move_controller/clear_fault",
++        "/lite_move_controller/enable",
++    ]
++
++
++def test_resume_fails_when_motors_not_run(monkeypatch) -> None:
++    _patch_resume(monkeypatch, [OK_STATUS, OK_STATUS, OK_STATUS], modes="Reset")
++    rt = types.SimpleNamespace(session=_ArmSession(), active_policy=None)
++    out = robot_ops.resume_motors(rt, confirm=True)
++    assert out["ok"] is False and rt.session.armed is False
++
++
++def test_resume_clears_bridge_fault_after_power_cut(monkeypatch) -> None:
++    bridge_fault = {"state_name": "FAULT", "state_detail": "底层安全故障", "bridge_authorized": "false",
++                    "bridge_arbitration_state": "FAULT"}
++    calls = _patch_resume(monkeypatch, [bridge_fault, FAULT_STATUS, OK_STATUS])
++    rt = types.SimpleNamespace(session=_ArmSession(), active_policy=None)
++    out = robot_ops.resume_motors(rt, confirm=True)
++    assert out["ok"] is True
++    assert calls[:2] == ["/lite_bridge/clear_fault", "set_enabled:True"]   # 先清桥，再上劲
++
++
++# --- 示例要求「已授权 STANDBY」：resume_motors 之后 Move 是 DWELL（真机实测会被示例拒绝）
++def test_check_disables_an_enabled_move_first(monkeypatch) -> None:
++    seq = iter([DWELL_AUTH, STANDBY_AUTH])
++    calls: list[str] = []
++    monkeypatch.setattr(robot_ops, "_move_status", lambda: next(seq))
++    monkeypatch.setattr(robot_ops, "_trigger", lambda name: calls.append(name) or {"success": True})
++    monkeypatch.setattr(robot_ops, "_run", lambda argv, timeout: (0, "ok"))
++    monkeypatch.setattr(robot_ops.time, "sleep", lambda s: None)
++    out = robot_ops.circle_square_test(_runtime(), action="check")
++    assert out["ok"] is True and calls == ["/lite_move_controller/disable"]
++
++
++def test_check_refuses_on_fault_without_clearing(monkeypatch) -> None:
++    fault = {"state_name": "FAULT", "state_detail": "实测关节越界", "bridge_authorized": "false"}
++    monkeypatch.setattr(robot_ops, "_move_status", lambda: dict(fault))
++    monkeypatch.setattr(robot_ops, "_trigger", lambda name: pytest.fail("check must not clear faults"))
++    out = robot_ops.circle_square_test(_runtime(), action="check")
++    assert out["ok"] is False and "resume_motors" in out["reason"]
++
++
++def test_prepare_full_clears_fault_reacquires_and_disables(monkeypatch) -> None:
++    fault = {"state_name": "FAULT", "state_detail": "实测关节越界", "bridge_authorized": "false",
++             "bridge_arbitration_state": "IDLE"}
++    unauth = {"state_name": "STANDBY", "bridge_authorized": "false", "bridge_arbitration_state": "IDLE"}
++    seq = iter([fault, unauth, DWELL_AUTH, STANDBY_AUTH])
++    calls: list[str] = []
++    monkeypatch.setattr(robot_ops, "_move_status", lambda: next(seq))
++    monkeypatch.setattr(robot_ops, "_trigger", lambda name: calls.append(name) or {"success": True})
++    monkeypatch.setattr(robot_ops.time, "sleep", lambda s: None)
++    ready, steps, status = robot_ops._prepare_move_for_example(full=True)
++    assert ready is True
++    assert calls == ["/lite_move_controller/clear_fault", "/lite_move_controller/enable",
++                     "/lite_move_controller/disable"]
++
++
++# --- 一致性：gentle_stop 抢占、操作互斥、失能毛刺 FAULT、看门狗标记、旧轨迹
++def test_gentle_stop_clears_disable_glitch_fault(monkeypatch) -> None:
++    calls = _patch_gentle(monkeypatch, settled=True)
++    glitch = {"state_name": "FAULT", "state_detail": "实测关节越界，禁止接管/继续运动：left_elbow_pitch=11.246376"}
++    seq = iter([glitch, {"state_name": "STANDBY", "bridge_authorized": "false"}])
++    monkeypatch.setattr(robot_ops, "_move_status", lambda: next(seq))
++    out = robot_ops.gentle_stop(_runtime(), confirm=True)
++    assert out["ok"] is True
++    assert calls[-1] == "/lite_move_controller/clear_fault"
++    assert out["move"]["state_name"] == "STANDBY"
++
++
++def test_gentle_stop_leaves_other_faults_alone(monkeypatch) -> None:
++    calls = _patch_gentle(monkeypatch, settled=True)
++    monkeypatch.setattr(robot_ops, "_move_status", lambda: {"state_name": "FAULT", "state_detail": "底层安全故障"})
++    robot_ops.gentle_stop(_runtime(), confirm=True)
++    assert "/lite_move_controller/clear_fault" not in calls
++
++
++def test_resume_aborts_when_gentle_stop_runs_meanwhile(monkeypatch) -> None:
++    calls = _patch_resume(monkeypatch, [OK_STATUS, OK_STATUS, OK_STATUS])
++
++    def enable_then_stop(enabled):
++        calls.append(f"set_enabled:{enabled}")
++        robot_ops._stop_seq += 1          # 另一个客户端此刻调了 gentle_stop
++        return [{"success": True}] * 2
++
++    monkeypatch.setattr(robot_ops, "_set_enabled", enable_then_stop)
++    rt = types.SimpleNamespace(session=_ArmSession(), active_policy=None)
++    out = robot_ops.resume_motors(rt, confirm=True)
++    assert out["ok"] is False and "gentle_stop" in out["reason"]
++    assert "/lite_move_controller/enable" not in calls and rt.session.armed is False
++
++
++def test_second_robot_operation_is_refused_not_queued() -> None:
++    assert robot_ops._acquire_ops("resume_motors") is None
++    try:
++        out = robot_ops.circle_square_test(_runtime(), action="check")
++        assert out["ok"] is False and "resume_motors is still running" in out["reason"]
++        out = robot_ops.resume_motors(_runtime(), confirm=True)
++        assert out["ok"] is False and "still running" in out["reason"]
++    finally:
++        robot_ops._release_ops()
++
++
++def test_resume_drops_stale_plan_before_arming_and_marks_enable(monkeypatch, tmp_path) -> None:
++    _patch_resume(monkeypatch, [OK_STATUS, OK_STATUS, OK_STATUS])
++    rt = types.SimpleNamespace(session=_ArmSession(), active_policy=None)
++    out = robot_ops.resume_motors(rt, confirm=True)
++    assert out["ok"] is True and rt.session.stopped == 1 and rt.session.armed is True
++    assert (tmp_path / "enable_intent").exists()
++
++
++def test_resume_stops_an_armed_session_first_then_rearms(monkeypatch) -> None:
++    # 上劲/切授权期间不能有目标在跑：已 arm 的会话也先 stop，最后再 arm
++    _patch_resume(monkeypatch, [OK_STATUS, OK_STATUS, OK_STATUS])
++    rt = types.SimpleNamespace(session=_ArmSession(armed=True), active_policy=None)
++    out = robot_ops.resume_motors(rt, confirm=True)
++    assert out["ok"] is True and rt.session.stopped == 1 and out["armed"] is True
++    assert out["steps"][0] == {"step": "mcp_stream_stop", "success": True, "was_armed": True}
++
++
++def test_motion_is_blocked_while_any_robot_operation_runs(monkeypatch) -> None:
++    assert robot_ops.motion_block_reason("move_joints_linear") is None
++    assert robot_ops._acquire_ops("resume_motors") is None
++    try:
++        assert "resume_motors" in robot_ops.motion_block_reason("arm")
++    finally:
++        robot_ops._release_ops()
++    with robot_ops._stop_lock:
++        assert "gentle_stop" in robot_ops.motion_block_reason("move_pose_linear")
++    monkeypatch.setattr(robot_ops, "_job_running", lambda: True)
++    assert "circle_square_test" in robot_ops.motion_block_reason("set_gripper")
++
++
++def test_mcp_motion_tools_refuse_during_robot_operation() -> None:
++    import asyncio
++    import json
++
++    from service_as_policy import mcp_server
++
++    class _S(_ArmSession):
++        def status(self):
++            return {"armed": self.armed, "plan": None, "planning": None}
++
++    rt = types.SimpleNamespace(session=_S(), active_policy=None)
++    app = mcp_server.build_server(rt)
++    calls = {"arm": {"confirm": True}, "move_joints_linear": {"target": [0.0] * 16},
++             "open_gripper": {"arm": "left"}}
++    assert robot_ops._acquire_ops("resume_motors") is None
++    try:
++        for name, args in calls.items():
++            res = asyncio.run(app.call_tool(name, args))
++            block = res[0] if isinstance(res, tuple) else res
++            out = json.loads(block[0].text)
++            assert out["ok"] is False and "resume_motors" in out["reason"], name
++    finally:
++        robot_ops._release_ops()
++    assert rt.session.armed is False
+diff -ruN a/lite_ws/src/lite_mcp_server/tests/test_tool_descriptions.py b/lite_ws/src/lite_mcp_server/tests/test_tool_descriptions.py
+--- a/lite_ws/src/lite_mcp_server/tests/test_tool_descriptions.py	2026-12-10 16:33:29.000000000 +0800
++++ b/lite_ws/src/lite_mcp_server/tests/test_tool_descriptions.py	2026-12-12 13:32:02.320938388 +0800
+@@ -39,12 +39,14 @@
+     "set_active_policy",
+     "set_policy_prompt",
+ }
++ROBOT_OPS_TOOLS = {"gentle_stop", "resume_motors", "circle_square_test"}
+ USE_MARKERS = ("Use this when", "Use when", "Use to", "Use for", "Use before", "Use after", "Use once", "Use ")
+ 
+ 
+-def _functions(path: str) -> dict[str, ast.FunctionDef]:
++def _functions(path: str) -> dict[str, ast.FunctionDef | ast.AsyncFunctionDef]:
++    # 阻塞型工具（gentle_stop 等）注册为 async（在工作线程里跑），同样要检查描述
+     tree = ast.parse(pathlib.Path(path).read_text())
+-    return {n.name: n for n in ast.walk(tree) if isinstance(n, ast.FunctionDef)}
++    return {n.name: n for n in ast.walk(tree) if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))}
+ 
+ 
+ TOOL_GROUPS = [
+@@ -56,6 +58,8 @@
+     ("service_as_policy/mcp_server.py", DEPTH_TOOLS),
+     ("call_policy_tools/tools.py", POLICY_TOOLS),
+     ("service_as_policy/mcp_server.py", POLICY_TOOLS),
++    ("service_as_policy/robot_ops.py", ROBOT_OPS_TOOLS),
++    ("service_as_policy/mcp_server.py", ROBOT_OPS_TOOLS),
+ ]
+ 
+ 

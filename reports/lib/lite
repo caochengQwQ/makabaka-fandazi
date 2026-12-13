@@ -1,0 +1,5 @@
+#!/usr/bin/env bash
+# Prime Lite 命令行包装：加载 ROS 环境（pinocchio、域 13、token）后运行 lite.py。用法见 lite --help。
+here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+source "$here/../rosenv.sh" >/dev/null 2>&1 || { echo '{"ok": false, "reason": "加载 reports/rosenv.sh 失败"}'; exit 1; }
+exec python3 -u "$here/lite.py" "$@"

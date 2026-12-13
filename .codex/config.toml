@@ -1,0 +1,39 @@
+# Codex project config for ~/Projects/Hackson (Prime Lite hackathon)
+# Robot MCP: lite_mcp_server (Streamable HTTP, Bearer auth).
+# The token is read from $MCP_AUTH_TOKEN — start Codex via ./codex-agent.sh,
+# which loads it from ~/.config/lite-mcp/robot.token (same as reports/rosenv.sh).
+
+# Project default = Full Access: bwrap sandbox cannot start on this machine
+# (RTM_NEWADDR not permitted), so a sandboxed session asks for every command.
+approval_policy = "never"
+sandbox_mode = "danger-full-access"
+
+[mcp_servers.lite_robot]
+url = "http://127.0.0.1:8765/mcp"
+bearer_token_env_var = "MCP_AUTH_TOKEN"
+startup_timeout_sec = 20
+tool_timeout_sec = 120
+# Operator authorises the whole task up front; no per-call MCP prompts.
+default_tools_approval_mode = "approve"
+
+# Read-only tools run without a prompt. Everything else (arm, move_*, grippers,
+# gentle_stop/resume_motors, circle_square_test, grasp steps that move) keeps
+# Codex's default per-call approval — the operator approves each real-robot action.
+[mcp_servers.lite_robot.tools.capabilities]
+approval_mode = "approve"
+[mcp_servers.lite_robot.tools.get_status]
+approval_mode = "approve"
+[mcp_servers.lite_robot.tools.get_joint_state]
+approval_mode = "approve"
+[mcp_servers.lite_robot.tools.get_ee_state]
+approval_mode = "approve"
+[mcp_servers.lite_robot.tools.get_gripper_state]
+approval_mode = "approve"
+[mcp_servers.lite_robot.tools.get_camera_image]
+approval_mode = "approve"
+[mcp_servers.lite_robot.tools.get_depth_image]
+approval_mode = "approve"
+[mcp_servers.lite_robot.tools.get_point_at_pixel]
+approval_mode = "approve"
+[mcp_servers.lite_robot.tools.grasp_flow_status]
+approval_mode = "approve"

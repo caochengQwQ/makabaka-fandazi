@@ -1,0 +1,207 @@
+diff --git a/lite_mcp_server/docs/mcp_usage.md b/lite_mcp_server/docs/mcp_usage.md
+index f0e5a86..e3e8bfb 100644
+--- a/lite_mcp_server/docs/mcp_usage.md
++++ b/lite_mcp_server/docs/mcp_usage.md
+@@ -195,6 +195,8 @@ mcp **1.x** 的写法差别只有两处：工厂名是 `streamablehttp_client(ur
+ 
+ #### `get_joint_state(joints=None)`
+ 
++ROS 节点使用双线程执行器，关节反馈有独立回调组，订阅队列只保留最新帧。正常时 `age_s` 取消息源时间差与接收时帧龄加上单调时钟经过时间的较大值。时钟倒退时将帧标记为过期。关节轨迹起点拒绝超过 200 ms 的反馈。重复、倒序、缺失时间戳或时间戳晚于节点时钟的帧不能刷新缓存。时钟重置后须重新同步。
++
+ * **参数**：`joints: [str]`（可选）只取这些关节名，未知名字直接拒绝并列出可用名。
+ * **返回**：`{ok, age_s, stamp_s, joints{name:{position,velocity,effort}}, units{...}}`。
+ * **局限**：广播端没发速度/力时对应字段为 `null`（不编造）；数值是**最近一帧**，不阻塞刷新。
+diff --git a/lite_mcp_server/service_as_policy/node.py b/lite_mcp_server/service_as_policy/node.py
+index bc3c51a..f47ba9b 100644
+--- a/lite_mcp_server/service_as_policy/node.py
++++ b/lite_mcp_server/service_as_policy/node.py
+@@ -18,7 +18,8 @@ import threading
+ from typing import Any
+ 
+ import rclpy
+-from rclpy.executors import ExternalShutdownException
++from rclpy.callback_groups import MutuallyExclusiveCallbackGroup
++from rclpy.executors import ExternalShutdownException, MultiThreadedExecutor
+ from rclpy.node import Node
+ from std_msgs.msg import String
+ from std_srvs.srv import Trigger
+@@ -123,12 +124,18 @@ class MotionServerNode(Node):
+             self._planner_namespace, self.cfg.move_action
+         )
+         self._mono_clock = MonotonicClock("control")
+-        self._joints = JointStateBuffer()
++        self._joints = JointStateBuffer(ros_time=lambda: self.get_clock().now().nanoseconds * 1e-9)
+         self._status = StatusBuffer()
+ 
+         from sensor_msgs.msg import JointState
+ 
+-        self.create_subscription(JointState, self.cfg.joint_states_topic, self._joints.on_message, 10)
++        # Keep feedback independent of planner/status timers. Other callbacks
++        # remain serialized in the node's default mutually exclusive group.
++        self._feedback_group = MutuallyExclusiveCallbackGroup()
++        self.create_subscription(
++            JointState, self.cfg.joint_states_topic, self._joints.on_message, 1,
++            callback_group=self._feedback_group,
++        )
+         from move_msgs.msg import MoveStatus
+ 
+         self.create_subscription(MoveStatus, self.cfg.moveit_status_topic, self._status.on_message, 10)
+@@ -664,11 +671,14 @@ class MotionServerNode(Node):
+ def main(argv: list[str] | None = None) -> None:
+     rclpy.init(args=argv if argv is not None else sys.argv)
+     node = MotionServerNode()
++    executor = MultiThreadedExecutor(num_threads=2)
+     try:
+-        rclpy.spin(node)
++        executor.add_node(node)
++        executor.spin()
+     except (KeyboardInterrupt, ExternalShutdownException):
+         pass
+     finally:
++        executor.shutdown()
+         node.destroy_node()
+         try:
+             rclpy.shutdown()
+diff --git a/lite_mcp_server/service_as_policy/ros_io.py b/lite_mcp_server/service_as_policy/ros_io.py
+index 98e42ef..9712ef4 100644
+--- a/lite_mcp_server/service_as_policy/ros_io.py
++++ b/lite_mcp_server/service_as_policy/ros_io.py
+@@ -124,18 +124,23 @@ class JointStateBuffer:
+     actually fills them (``lite`` currently publishes position only for some joints).
+     """
+ 
+-    def __init__(self) -> None:
++    def __init__(self, *, ros_time: Callable[[], float] | None = None,
++                 max_age_s: float = 0.2) -> None:
++        self._ros_time = ros_time
++        self._max_age_s = max_age_s
+         self._lock = threading.Lock()
+         self._by_name: dict[str, tuple[float, float | None, float | None]] = {}
+         self._stamp_s: float | None = None
+         self._recv_mono: float | None = None
++        self._age_at_recv = 0.0
+ 
+     def on_message(self, msg: Any) -> None:
+         names = list(getattr(msg, "name", []))
+         positions = list(getattr(msg, "position", []))
+         velocities = list(getattr(msg, "velocity", []) or [])
+         efforts = list(getattr(msg, "effort", []) or [])
+-        if not names or len(names) != len(positions):
++        if (not names or len(names) != len(positions) or len(set(names)) != len(names)
++                or not np.isfinite(positions).all()):
+             return
+         by_name: dict[str, tuple[float, float | None, float | None]] = {}
+         for i, name in enumerate(names):
+@@ -149,13 +154,33 @@ class JointStateBuffer:
+         if stamp is not None:
+             stamp_s = float(getattr(stamp, "sec", 0)) + float(getattr(stamp, "nanosec", 0)) * 1e-9
+         with self._lock:
++            if self._ros_time is not None:
++                now = self._ros_time()
++                # A duplicate packet must not restart the receive watchdog.
++                if stamp_s is None or not (0 < stamp_s <= now):
++                    return
++                if self._stamp_s is not None and stamp_s <= self._stamp_s:
++                    return
++                self._age_at_recv = now - stamp_s
+             self._by_name = by_name
+             self._stamp_s = stamp_s
+             self._recv_mono = time.monotonic()
+ 
++    def _age_locked(self) -> float:
++        if self._recv_mono is None:
++            return float("inf")
++        elapsed = max(0.0, time.monotonic() - self._recv_mono)
++        if self._ros_time is None:
++            return elapsed
++        age = self._ros_time() - self._stamp_s
++        # A backwards ROS clock jump invalidates the previously cached sample.
++        return max(self._age_at_recv + elapsed, age) if age >= 0 else float("inf")
++
+     def values(self) -> np.ndarray | None:
+         """Positions in the canonical 16- or 14-dim order (None when incomplete)."""
+         with self._lock:
++            if self._age_locked() > self._max_age_s:
++                return None
+             by_name = dict(self._by_name)
+         if all(name in by_name for name in JOINT_NAMES):
+             return np.array([by_name[name][0] for name in JOINT_NAMES], dtype=np.float64)
+@@ -170,8 +195,8 @@ class JointStateBuffer:
+         with self._lock:
+             by_name = dict(self._by_name)
+             stamp_s = self._stamp_s
+-            recv = self._recv_mono
+-        if not by_name:
++            age_s = self._age_locked()
++        if not by_name or not np.isfinite(age_s):
+             return None
+         names = tuple(name for name in JOINT_NAMES if name in by_name)
+         if not names:  # 只认识契约里的关节；全不认识就不返回
+@@ -179,7 +204,6 @@ class JointStateBuffer:
+         positions = tuple(by_name[name][0] for name in names)
+         velocities = tuple(by_name[name][1] for name in names)
+         efforts = tuple(by_name[name][2] for name in names)
+-        age_s = None if recv is None else max(0.0, time.monotonic() - recv)
+         return JointStateSnapshot(
+             names=names,
+             positions=positions,
+diff --git a/lite_mcp_server/tests/test_ros_io.py b/lite_mcp_server/tests/test_ros_io.py
+index d272b1d..bcce6cc 100644
+--- a/lite_mcp_server/tests/test_ros_io.py
++++ b/lite_mcp_server/tests/test_ros_io.py
+@@ -93,3 +93,55 @@ def test_ros_config_rejects_arms_mode() -> None:
+     node = FakeNode({"joint_mode": "arms"})
+     with pytest.raises(ValueError, match="arms_grippers"):
+         RosConfig.from_node(node)
++
++
++def test_stamp_age_and_reordered_feedback(monkeypatch):
++    t = [10.]
++    monkeypatch.setattr("service_as_policy.ros_io.time.monotonic", lambda: t[0])
++    buf = JointStateBuffer(ros_time=lambda: t[0])
++
++    def send(stamp, value):
++        m = joint_msg(JOINT_NAMES, [value] * 16)
++        m.header.stamp.sec, m.header.stamp.nanosec = divmod(round(stamp * 1e9), 10**9)
++        buf.on_message(m)
++
++    send(9.65, 1)
++    assert buf.snapshot().age_s == pytest.approx(.35)
++    assert buf.values() is None
++    send(9.99, 2)
++    for stamp in (9.99, 9.97, 10.01, 0):
++        send(stamp, 3)
++    send(10., float("nan"))
++    assert buf.values()[0] == 2
++    t[0] = 9.
++    assert buf.snapshot() is None
++    assert buf.values() is None
++    t[0] = 10.21
++    assert buf.values() is None
++    send(10.2, 4)
++    assert buf.values()[0] == 4
++
++
++def test_monotonic_timeout_with_paused_ros_clock(monkeypatch):
++    t = [0.]
++    monkeypatch.setattr("service_as_policy.ros_io.time.monotonic", lambda: t[0])
++    buf = JointStateBuffer(ros_time=lambda: 1e-9)
++    msg = joint_msg(JOINT_NAMES, [0.] * 16)
++    buf.on_message(msg)
++    t[0] = .21
++    buf.on_message(msg)
++    assert buf.snapshot().age_s == pytest.approx(.21)
++    assert buf.values() is None
++
++
++def test_queued_frame_expires_at_202ms_with_frozen_ros_time(monkeypatch):
++    t = [0.]
++    monkeypatch.setattr("service_as_policy.ros_io.time.monotonic", lambda: t[0])
++    buf = JointStateBuffer(ros_time=lambda: 1.19)
++    msg = joint_msg(JOINT_NAMES, [0.] * 16)
++    msg.header.stamp.sec, msg.header.stamp.nanosec = 1, 0
++    buf.on_message(msg)
++    assert buf.values() is not None
++    t[0] = .012
++    assert buf.snapshot().age_s == pytest.approx(.202)
++    assert buf.values() is None
